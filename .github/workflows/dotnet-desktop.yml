@@ -99,19 +99,26 @@ jobs:
           nc -z localhost $port || { cat "$RUNNER_TEMP/server-$port.log"; exit 1; }
         done
 
+    # Time limits on the end-to-end tests: a hang fails its step in minutes instead of running until the job's
+    # timeout, and the server logs are then printed (last step).
     - name: End-to-end tests (plain)
+      timeout-minutes: 5
       run: cargo test -p frozencache-client --test dotnet_server
       env:
         FROZENCACHE_TEST_SERVER: localhost:5123
 
     - name: End-to-end tests (TLS)
+      timeout-minutes: 5
       run: cargo test -p frozencache-client --test dotnet_server
       env:
         FROZENCACHE_TEST_SERVER: localhost:5124
         FROZENCACHE_TEST_TLS: "1"
 
+    # One test at a time (they run serially anyway, behind a shared lock): the runner then prints each test's name
+    # before running it, so the log names a test that hangs.
     - name: End-to-end tests (Aggregator, two replicas)
-      run: cargo test -p frozencache-client --test aggregator
+      timeout-minutes: 5
+      run: cargo test -p frozencache-client --test aggregator -- --test-threads=1
       env:
         FROZENCACHE_TEST_SERVERS: localhost:5123+localhost:5125
 

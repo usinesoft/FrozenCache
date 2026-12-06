@@ -43,6 +43,11 @@ exe and the tools are absent. CI collects coverage on the Debug leg and uploads 
 Test targets `net10.0`; other projects multi-target `net8.0;net10.0`. `PersistentStore` and `ProfilingTool` use
 `AllowUnsafeBlocks` (memory-mapped file pointer access).
 
+`build-package.ps1` (repo root; Windows PowerShell 5.1 or `pwsh`) publishes the server and PerfTest as Native AOT
+Release for the current OS, as CI's `publish-aot` job does, builds the Rust `perftest` (`cargo build --release`;
+`-SkipRust` to leave it out), and zips them into `artifacts/` (git-ignored) with the release packages' layout
+(`FrozenCache/`, `PerfTest/`) plus `perftest-rust/`.
+
 There is no separate lint step; `dotnet build` surfaces analyzer warnings (Roslyn + SonarAnalyzer-style `S`-prefixed
 rule suppressions appear inline, e.g. `#pragma warning disable S6667`).
 
@@ -166,6 +171,14 @@ tests and tools can depend on the server engine without dragging in the web host
   (`IsConnectionFailure`: I/O errors and `ConnectionClosedException`, the `CacheException` subtype `Connector` throws
   when the server closes the connection instead of answering) — never on server-reported `CacheException`s, and for
   streams only before the first result. A stream not read to its end leaves unread batches on its connection, so it
-  goes back via `ConnectorPool.Discard` (close and replace), never `Return`.
-- `LruLocalCache` (per-collection, opt-in via `Aggregator.ConfigureLocalCache`) sits in front of server queries
-  and also caches negative lookups (a "not found" marker) to avoid repeated round-trips for missing keys.
+  goes back via `ConnectorPool.Discard` (close and replace), never `Return`. Requests on a pooled connector go through
+  `Aggregator.RunOn`: `Return` on success; on a connection failure close it and `MarkAsNotConnected`; after any other
+  failure (server-reported error, unexpected response) `Discard`, without marking the server down. A pool that loses
+  its connection completes its channel, so callers waiting in `ConnectorPool.Get` fail at once
+  (`InvalidOperationException`, also thrown when no replica is connected) instead of waiting for the watchdog.
+- `LruLocalCache` (per-collection, opt-in via `Aggregator.ConfigureLocalCache`) sits in front of single-key
+  `QueryRawDataByPrimaryKey`/`QueryByPrimaryKey` calls only — a query for several keys goes straight to the server
+  in one round trip, since the server's answer doesn't say which key each document belongs to. It caches every
+  document of a key (`CachedItem.Documents`: primary keys may be duplicated) and negative lookups (a "not found"
+  marker). Its lock covers only the in-memory structures, never the server fetch; a fetch that overlaps a `Clear`
+  (new version) doesn't store its result. `PerfTest read --threads n --localCache` measures it under concurrency.

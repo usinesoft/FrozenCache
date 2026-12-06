@@ -111,17 +111,18 @@ public class Aggregator
 
     public void ConfigureLocalCache(string collectionName, int capacity)
     {
-        _localCaches[collectionName] = new LruLocalCache(key =>
+        _localCaches[collectionName] = new LruLocalCache(async key =>
         {
             // if the item is not in the local cache, we try to get it from the servers
-            var item = InternalQueryRawDataByPrimaryKey(collectionName, key).GetAwaiter().GetResult();
-            if (item.Count == 0)
+            var documents = await InternalQueryRawDataByPrimaryKey(collectionName, key);
+            if (documents.Count == 0)
                 return null; // not found on the server either
 
+            // all of them: a primary key may match several documents
             return new CachedItem
             {
                 PrimaryKey = key,
-                Data = item[0]
+                Documents = documents
             };
         }, evictionLimit: capacity, evictionCount: 1000);
     }
@@ -177,8 +178,8 @@ public class Aggregator
     /// When given, prefer replicas known to have this collection's last version. If none are known to have
     /// it (e.g. right after a feed, before every replica's watchdog has caught up, or no replica has reported
     /// this collection yet), falls back to any connected replica rather than fail the call - deliberately, so
-    /// this can never throw for a reason <see cref="InternalQueryRawDataByPrimaryKey"/>'s unconditional retry
-    /// loop can't recover from (it retries on any exception with no backoff).
+    /// this doesn't fail a query that a connected replica could answer. Throws
+    /// <see cref="InvalidOperationException"/> if no replica is connected.
     /// </param>
     private async Task<Connector> Get(string? collectionName = null)
     {
@@ -238,15 +239,33 @@ public class Aggregator
     }
 
     /// <summary>
-    /// Runs a request on a connector of <paramref name="pool"/>, which is then returned to it - or, if the
-    /// connection failed, closed and the pool marked as disconnected (its watchdog reconnects it).
+    /// Runs a request on a connector of <paramref name="pool"/>: see <see cref="RunOn{T}"/>.
     /// </summary>
     private static async Task WithConnector(ConnectorPool pool, Func<Connector, Task> request)
     {
-        var connector = await pool.Get();
-        try
+        await RunOn(pool, await pool.Get(), async connector =>
         {
             await request(connector);
+            return true;
+        });
+    }
+
+    private static async Task<T> WithConnector<T>(ConnectorPool pool, Func<Connector, Task<T>> request) =>
+        await RunOn(pool, await pool.Get(), request);
+
+    /// <summary>
+    /// Runs a request on <paramref name="connector"/>, taken from <paramref name="pool"/>, then gives it back
+    /// according to the outcome: returned to the pool on success; if the connection failed, closed and the pool
+    /// marked as disconnected (its watchdog reconnects it); after any other failure (an error reported by the
+    /// server, an unexpected response...) part of an answer may remain unread, so it is closed and replaced,
+    /// without marking the server down. Failures are rethrown.
+    /// </summary>
+    private static async Task<T> RunOn<T>(ConnectorPool pool, Connector connector, Func<Connector, Task<T>> request)
+    {
+        T result;
+        try
+        {
+            result = await request(connector);
         }
         catch (Exception e) when (IsConnectionFailure(e))
         {
@@ -254,8 +273,14 @@ public class Aggregator
             pool.MarkAsNotConnected();
             throw;
         }
+        catch (Exception)
+        {
+            pool.Discard(connector);
+            throw;
+        }
 
         pool.Return(connector);
+        return result;
     }
 
     /// <summary>
@@ -288,16 +313,15 @@ public class Aggregator
                 result[i] = null;
                 return;
             }
-            var connector = await pool.Get();
+
             try
             {
-                result[i] = await connector.GetCollectionsDescription();
-                Return(connector);
+                result[i] = await WithConnector(pool, connector => connector.GetCollectionsDescription());
             }
-            catch (Exception)
+            catch (Exception e) when (IsConnectionFailure(e) || e is InvalidOperationException)
             {
-
-                pool.MarkAsNotConnected();
+                // the connection failed (the pool is now marked as disconnected), or was lost meanwhile; an
+                // error reported by the server is not a disconnection: it is thrown
                 result[i] = null;
             }
         });
@@ -307,51 +331,49 @@ public class Aggregator
 
     public async Task<List<byte[]>> QueryRawDataByPrimaryKey(string collection, params long[] keys)
     {
-        List<byte[]> result = new List<byte[]>(keys.Length);
-
-        if (_localCaches.TryGetValue(collection, out var cache))
+        // only single-key queries go through the local cache: a query for several keys is one round trip to the
+        // server, while the cache would fetch each missing key separately (the server's answer doesn't say which
+        // key each document belongs to)
+        if (keys.Length == 1 && _localCaches.TryGetValue(collection, out var cache))
         {
-            foreach (var key in keys)
-            {
-                var item = cache.TryGet(key);
-                if (item != null)
-                {
-                    result.Add(item.Data);
-                }
-            }
-
-            return result;
+            var item = await cache.TryGetAsync(keys[0]);
+            return item == null ? [] : [.. item.Documents];
         }
 
         return await InternalQueryRawDataByPrimaryKey(collection, keys);
     }
 
+    /// <summary>
+    /// Queries one replica, and another one if its connection fails (that replica is then marked as
+    /// disconnected, until its watchdog reconnects it). An error reported by the server is not retried: it
+    /// would be the same on every replica. Throws <see cref="InvalidOperationException"/> once no replica is
+    /// connected.
+    /// </summary>
     private async Task<List<byte[]>> InternalQueryRawDataByPrimaryKey(string collection, params long[] keys)
     {
-        
-        Connector? connector = null;
-        try
+        while (true)
         {
-            connector = await Get(collection);
-            return await connector.QueryByPrimaryKey(collection, keys);
-        }
-        catch (Exception)
-        {
-            if (connector != null)
+            Connector connector;
+            try
             {
-                var serverAddress = connector.Address;
-                var pool = _pools.FirstOrDefault(p => p.Address == serverAddress);
-                pool?.MarkAsNotConnected();
+                connector = await Get(collection);
             }
-            
-            // try another server
-            return await InternalQueryRawDataByPrimaryKey(collection, keys);
+            catch (InvalidOperationException) when (_pools.Any(p => p.IsConnected))
+            {
+                // the selected replica went down meanwhile, but another one is still connected
+                continue;
+            }
 
-        }
-        finally
-        {
-            if (connector != null)
-                Return(connector);
+            var pool = _pools.First(p => p.Address == connector.Address);
+
+            try
+            {
+                return await RunOn(pool, connector, c => c.QueryByPrimaryKey(collection, keys));
+            }
+            catch (Exception e) when (IsConnectionFailure(e))
+            {
+                Debug.Print($"QueryByPrimaryKey : replica {pool.Address} failed, trying another one: {e.Message}");
+            }
         }
     }
 
@@ -471,7 +493,17 @@ public class Aggregator
     {
         while (true)
         {
-            var connector = await Get(collection);
+            Connector connector;
+            try
+            {
+                connector = await Get(collection);
+            }
+            catch (InvalidOperationException) when (_pools.Any(p => p.IsConnected))
+            {
+                // the selected replica went down meanwhile, but another one is still connected
+                continue;
+            }
+
             var pool = _pools.FirstOrDefault(p => p.Address == connector.Address);
 
             var results = open(connector).GetAsyncEnumerator(CancellationToken.None);

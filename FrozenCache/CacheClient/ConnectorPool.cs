@@ -12,12 +12,23 @@ namespace CacheClient;
 /// </summary>
 public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 {
-    private readonly Channel<Connector> _pool = Channel.CreateUnbounded<Connector>();
+    /// <summary>
+    ///     The idle connectors. Replaced by a new, empty one when the connection is lost: the old one is completed,
+    ///     so that callers waiting in <see cref="Get" /> fail at once instead of waiting until the watchdog
+    ///     reconnects.
+    /// </summary>
+    private volatile Channel<Connector> _pool = Channel.CreateUnbounded<Connector>();
 
     
     public string Address { get; }
 
-    public bool IsConnected { get; private set; }
+    private volatile bool _isConnected;
+
+    public bool IsConnected
+    {
+        get => _isConnected;
+        private set => _isConnected = value;
+    }
 
     /// <summary>
     /// Raised by the watchdog when a collection's last version differs from the one observed on the previous
@@ -50,9 +61,18 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
     private readonly CancellationTokenSource _cancellationTokenSource = new();
 
-    private void ClearPool()
+    /// <summary>
+    ///     Closes the idle connectors and completes their channel, which fails the callers waiting for one. With
+    ///     <paramref name="reopen" />, a new empty channel takes its place, for the connectors of the next
+    ///     reconnection; otherwise (on dispose) the pool stays closed.
+    /// </summary>
+    private void ClosePool(bool reopen)
     {
-        while(_pool.Reader.TryRead(out var connector))
+        var closed = reopen ? Interlocked.Exchange(ref _pool, Channel.CreateUnbounded<Connector>()) : _pool;
+
+        closed.Writer.TryComplete();
+
+        while (closed.Reader.TryRead(out var connector))
         {
             connector.Dispose();
         }
@@ -136,9 +156,7 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
         if (!serverUp)
         {
-            IsConnected = false;
-
-            ClearPool();
+            MarkAsNotConnected();
 
             Debug.Print("watchdog : server is down, clearing pool and marking as not connected");
         }
@@ -265,7 +283,8 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
         for (var i = 0; i < _capacity; i++)
         {
             var connector = new Connector(_server, _port, _useSsl, _validateServerCertificate);
-            if (connector.Connect()) _pool.Writer.TryWrite(connector);
+            if (!connector.Connect() || !_pool.Writer.TryWrite(connector))
+                connector.Dispose();
         }
 
         IsConnected = _pool.Reader.TryPeek(out _);
@@ -295,18 +314,34 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
 
     /// <summary>
-    ///     Gets a connector from the pool, waiting if necessary until one becomes available.
+    ///     Gets a connector from the pool, waiting if necessary until one becomes available. Throws
+    ///     <see cref="InvalidOperationException" /> if the pool is not connected, including when it loses its
+    ///     connection while waiting.
     /// </summary>
     /// <returns>A connector from the pool.</returns>
     public async Task<Connector> Get()
     {
-        if (!IsConnected)
-            throw new InvalidOperationException(
-                "The pool is not connected to the server. Please check the connection status.");
+        // the channel first: if the pool is marked as not connected after this, the channel is completed, and
+        // if before, the check below sees it
+        var pool = _pool;
 
-        return await _pool.Reader.ReadAsync();
-        
+        if (!IsConnected)
+            throw NotConnected();
+
+        try
+        {
+            // no cancellation: a waiting caller is released when the pool loses its connection or is disposed,
+            // both of which complete the channel
+            return await pool.Reader.ReadAsync(CancellationToken.None);
+        }
+        catch (ChannelClosedException)
+        {
+            throw NotConnected();
+        }
     }
+
+    private static InvalidOperationException NotConnected() =>
+        new("The pool is not connected to the server. Please check the connection status.");
 
     /// <summary>
     ///     Returns a connector back to the pool.
@@ -322,8 +357,11 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
             MarkAsNotConnected();
             return;
         }
-        
-        _pool.Writer.TryWrite(connector);
+
+        // not into a pool that lost its connection (or was disposed) meanwhile: it is refilled on reconnection
+        var pool = _pool;
+        if (!IsConnected || !pool.Writer.TryWrite(connector))
+            connector.Dispose();
     }
 
     /// <summary>
@@ -344,7 +382,8 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
         var replacement = new Connector(_server, _port, _useSsl, _validateServerCertificate);
         if (replacement.Connect())
         {
-            _pool.Writer.TryWrite(replacement);
+            if (!_pool.Writer.TryWrite(replacement))
+                replacement.Dispose();
         }
         else
         {
@@ -367,7 +406,7 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
         _cancellationTokenSource.Dispose();
 
-        ClearPool();
+        ClosePool(reopen: false);
     }
 
     
@@ -385,7 +424,7 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
         _cancellationTokenSource.Dispose();
 
-        ClearPool();
+        ClosePool(reopen: false);
     }
 
     /// <summary>
@@ -393,10 +432,9 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
     /// </summary>
     public void MarkAsNotConnected()
     {
-        
+        // before closing the channel: see Get
         IsConnected = false;
-    
-        ClearPool();
-    
+
+        ClosePool(reopen: true);
     }
 }

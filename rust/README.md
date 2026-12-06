@@ -102,18 +102,18 @@ async fn main() -> frozencache_client::Result<()> {
 
 Deliberate, where the .NET behavior is a problem:
 
-- **Primary-key queries retry only connection failures.** The .NET `QueryRawDataByPrimaryKey` retries every
-  exception and marks the replica down each time, so a query on an unknown collection takes every replica down in
-  turn.
-- **The local cache doesn't block.** The .NET cache fetches missing keys synchronously under a global lock,
-  serializing every query. Its statistics are always current; in .NET they only change on a cache miss. And an
-  empty document is not mistaken for a missing one: .NET uses an empty array as its "not found" marker.
 - **Versions known at once.** After a feed, each replica's new version is recorded immediately, rather than at the
   next watchdog check (up to 10 s later), so reads go straight to the new version. Version changes that happen
   while a server is down are reported when it reconnects.
 - **No pool overgrowth:** a connection lent before a reconnection is dropped when returned, rather than added to an
   already refilled pool.
 - `KeyProducers` (converting strings, dates or decimals to `long` keys) is not ported.
+
+Not yet aligned with the .NET client, which changed since this port:
+
+- **The .NET local cache serves only single-key queries.** A .NET query for several keys goes straight to the
+  server in one request; here, it goes through the cache, with one request per missing key.
+- **The .NET local cache keeps every document of a key**, so it also works for duplicate primary keys; here, one.
 
 ## Connector: one connection
 
@@ -173,13 +173,19 @@ The same command line and output as the .NET PerfTest, so both can be run agains
 
 ```text
 perftest [feed|read|stream|secondary] [--server host:port | --servers host1:port1+host2:port2+...]
-         [--collection name] [--size count] [--queries count] [--ssl]
+         [--collection name] [--size count] [--queries count] [--threads count] [--localCache [capacity]] [--ssl]
 ```
 
 ```bash
 cargo run --release -p perftest -- feed --server localhost:5123 --size 2000000
 cargo run --release -p perftest -- secondary --servers cache-01:5123+cache-02:5123 --queries 1000
+cargo run --release -p perftest -- read --threads 10 --localCache
 ```
+
+`read --threads n` queries from n concurrent callers through the Aggregator, 5 s per batch size (1, 10 and 100
+keys per call) after a 1-caller baseline, and reports throughput, latency percentiles, client CPU and the speedup
+over 1 caller; `--localCache [capacity]` goes through the local cache (default 1/10 of the collection) and adds
+its hit rate. Each pool gets at least one connection per caller. `perftest --help` lists every option.
 
 With `--servers`, every action goes through the Aggregator: `feed` feeds every replica, `read`, `stream` and
 `secondary` spread across them, and each run starts by listing what every replica reports for the collection.

@@ -424,7 +424,9 @@ dependencies = [
  "chrono",
  "clap",
  "frozencache-client",
+ "libc",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

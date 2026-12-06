@@ -61,10 +61,16 @@ public class DropCollectionTest
 
         var feed = _store.FeedCollectionAsync("persons", "v001", ItemsThenFailure());
 
-        var drop = Task.Run(() => _store.DropCollection("persons"));
-        await Task.Delay(300);
+        // Nothing here depends on the thread pool until the feed is released: the drop gets a thread of its own,
+        // and the test waits on its own thread. Under thread-pool starvation (a loaded CI runner), a pooled drop
+        // or an awaited delay could be late by more than the drop's 10 s wait for the feed lock, which then
+        // times out ("being fed") and makes the check below fail for the wrong reason.
+        var drop = Task.Factory.StartNew(() => _store.DropCollection("persons"), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Thread.Sleep(300);
         Assert.That(drop.IsCompleted, Is.False, "the drop must wait for the feed");
 
+        // completes the feed's await inline: the feed aborts and releases its lock on this thread
         failNow.SetResult();
         Assert.ThrowsAsync<IOException>(async () => await feed);
         await drop;
