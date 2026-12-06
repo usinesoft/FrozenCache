@@ -166,6 +166,14 @@ tests and tools can depend on the server engine without dragging in the web host
   (`IsConnectionFailure`: I/O errors and `ConnectionClosedException`, the `CacheException` subtype `Connector` throws
   when the server closes the connection instead of answering) — never on server-reported `CacheException`s, and for
   streams only before the first result. A stream not read to its end leaves unread batches on its connection, so it
-  goes back via `ConnectorPool.Discard` (close and replace), never `Return`.
-- `LruLocalCache` (per-collection, opt-in via `Aggregator.ConfigureLocalCache`) sits in front of server queries
-  and also caches negative lookups (a "not found" marker) to avoid repeated round-trips for missing keys.
+  goes back via `ConnectorPool.Discard` (close and replace), never `Return`. Requests on a pooled connector go through
+  `Aggregator.RunOn`: `Return` on success; on a connection failure close it and `MarkAsNotConnected`; after any other
+  failure (server-reported error, unexpected response) `Discard`, without marking the server down. A pool that loses
+  its connection completes its channel, so callers waiting in `ConnectorPool.Get` fail at once
+  (`InvalidOperationException`, also thrown when no replica is connected) instead of waiting for the watchdog.
+- `LruLocalCache` (per-collection, opt-in via `Aggregator.ConfigureLocalCache`) sits in front of single-key
+  `QueryRawDataByPrimaryKey`/`QueryByPrimaryKey` calls only — a query for several keys goes straight to the server
+  in one round trip, since the server's answer doesn't say which key each document belongs to. It caches every
+  document of a key (`CachedItem.Documents`: primary keys may be duplicated) and negative lookups (a "not found"
+  marker). Its lock covers only the in-memory structures, never the server fetch; a fetch that overlaps a `Clear`
+  (new version) doesn't store its result. `PerfTest read --threads n --localCache` measures it under concurrency.

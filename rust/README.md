@@ -102,18 +102,18 @@ async fn main() -> frozencache_client::Result<()> {
 
 Deliberate, where the .NET behavior is a problem:
 
-- **Primary-key queries retry only connection failures.** The .NET `QueryRawDataByPrimaryKey` retries every
-  exception and marks the replica down each time, so a query on an unknown collection takes every replica down in
-  turn.
-- **The local cache doesn't block.** The .NET cache fetches missing keys synchronously under a global lock,
-  serializing every query. Its statistics are always current; in .NET they only change on a cache miss. And an
-  empty document is not mistaken for a missing one: .NET uses an empty array as its "not found" marker.
 - **Versions known at once.** After a feed, each replica's new version is recorded immediately, rather than at the
   next watchdog check (up to 10 s later), so reads go straight to the new version. Version changes that happen
   while a server is down are reported when it reconnects.
 - **No pool overgrowth:** a connection lent before a reconnection is dropped when returned, rather than added to an
   already refilled pool.
 - `KeyProducers` (converting strings, dates or decimals to `long` keys) is not ported.
+
+Not yet aligned with the .NET client, which changed since this port:
+
+- **The .NET local cache serves only single-key queries.** A .NET query for several keys goes straight to the
+  server in one request; here, it goes through the cache, with one request per missing key.
+- **The .NET local cache keeps every document of a key**, so it also works for duplicate primary keys; here, one.
 
 ## Connector: one connection
 
