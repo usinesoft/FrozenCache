@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using CacheClient;
+using CacheClient.LocalCache;
 using Messages;
 
 #pragma warning disable S112
@@ -26,6 +27,24 @@ namespace PerfTest
         /// </summary>
         private const int Concurrency = 8;
 
+        /// <summary>
+        /// Duration of each measured run of the parallel read (--threads), preceded by a warm-up of
+        /// <see cref="ParallelWarmUpSeconds"/>.
+        /// </summary>
+        private const int ParallelRunSeconds = 5;
+        private const int ParallelWarmUpSeconds = 1;
+
+        /// <summary>
+        /// Keys per call in the parallel read.
+        /// </summary>
+        private static readonly int[] ParallelBatchSizes = [1, 10, 100];
+
+        /// <summary>
+        /// Default capacity of the local cache (--localCache), as a fraction of the collection: with random keys,
+        /// most lookups miss and go to the server.
+        /// </summary>
+        private const int DefaultLocalCacheDivisor = 10;
+
         private static readonly string Usage = $"""
             Usage: PerfTest [feed|read|stream|secondary] [options]
 
@@ -42,6 +61,12 @@ namespace PerfTest
               --collection <name>           collection name (default {DefaultCollection})
               --size <count>                number of items to feed; feed only (default {DefaultSize})
               --queries <count>             number of queries per run; secondary only (default {DefaultQueries})
+              --threads <count>             read only: query from this many concurrent callers through the Aggregator,
+                                            for {ParallelRunSeconds} s per batch size ({string.Join(", ", ParallelBatchSizes)} keys per call), after a
+                                            baseline with 1 caller; each pool gets at least one connection per caller
+              --localCache [capacity]       read only: query through the Aggregator's local cache of this many items
+                                            (default 1/{DefaultLocalCacheDivisor} of the collection, so that most lookups miss);
+                                            with --threads, or else with a single caller
               --ssl                         connect over TLS (server certificate is not validated)
             """;
 
@@ -53,6 +78,9 @@ namespace PerfTest
             string collection = DefaultCollection;
             int size = DefaultSize;
             int queries = DefaultQueries;
+            int? threads = null;
+            bool localCache = false;
+            int? localCacheCapacity = null;
             bool useSsl = false;
 
             for (int i = 0; i < args.Length; i++)
@@ -87,6 +115,20 @@ namespace PerfTest
                         queries = parsedQueries;
                         i++;
                         break;
+                    case "--threads" when i + 1 < args.Length && int.TryParse(args[i + 1], out var parsedThreads) && parsedThreads > 0:
+                        threads = parsedThreads;
+                        i++;
+                        break;
+                    case "--localcache":
+                        localCache = true;
+                        if (i + 1 < args.Length && int.TryParse(args[i + 1], out var parsedCapacity))
+                        {
+                            if (parsedCapacity <= 0)
+                                goto default;
+                            localCacheCapacity = parsedCapacity;
+                            i++;
+                        }
+                        break;
                     default:
                         Console.WriteLine($"Invalid or incomplete option: {arg}");
                         Console.WriteLine(Usage);
@@ -100,6 +142,18 @@ namespace PerfTest
                 Console.WriteLine(Usage);
                 return 1;
             }
+
+            if ((threads != null || localCache) && action != "read")
+            {
+                Console.WriteLine("--threads and --localCache apply only to the read action");
+                return 1;
+            }
+
+            // the local cache lives in the Aggregator, which the parallel read goes through
+            if (localCache)
+                threads ??= 1;
+
+            var cacheCapacity = localCache ? localCacheCapacity ?? 0 : (int?)null; // 0: default, sized on the collection
 
             if (server != null && servers != null)
             {
@@ -118,7 +172,7 @@ namespace PerfTest
                 Console.WriteLine($"Action:{action}, Servers:{string.Join("+", cluster.Select(Address))}, " +
                                   $"Collection:{collection}, Ssl:{useSsl}");
 
-                return await RunOnCluster(action, cluster, useSsl, collection, size, queries);
+                return await RunOnCluster(action, cluster, useSsl, collection, size, queries, threads, cacheCapacity);
             }
 
             server ??= DefaultServer;
@@ -161,6 +215,13 @@ namespace PerfTest
 
                     if (action == "secondary")
                         await QueryBySecondaryKey([(host, port)], useSsl, collection, info, queries);
+                    else if (threads != null)
+                    {
+                        // a Connector serves one call at a time: concurrent callers go through the Aggregator
+                        var aggregator = new Aggregator(Math.Max(Concurrency, threads.Value), useSsl, false, 10_000,
+                            (host, port));
+                        await ReadThroughAggregator(aggregator, collection, info, threads.Value, cacheCapacity);
+                    }
                     else
                         await ReadData(ids => connector.QueryByPrimaryKey(collection, ids), info.Count);
                 }
@@ -223,12 +284,13 @@ namespace PerfTest
         /// The same actions on a cluster of replicas, through the Aggregator (without local cache).
         /// </summary>
         private static async Task<int> RunOnCluster(string action, (string Host, int Port)[] cluster, bool useSsl,
-            string collection, int size, int queries)
+            string collection, int size, int queries, int? threads, int? cacheCapacity)
         {
             try
             {
-                // certificate validation is skipped, as for a single server
-                var aggregator = new Aggregator(Concurrency, useSsl, false, 10_000, cluster);
+                // certificate validation is skipped, as for a single server; with --threads, at least one
+                // connection per concurrent caller, so that callers never wait for a free connection
+                var aggregator = new Aggregator(Math.Max(Concurrency, threads ?? 1), useSsl, false, 10_000, cluster);
 
                 if (action == "feed")
                     return await FeedCluster(aggregator, cluster, collection, size) ? 0 : 1;
@@ -241,6 +303,8 @@ namespace PerfTest
                     await StreamData(aggregator.StreamAllData(collection)); // from one replica, like any client
                 else if (action == "secondary")
                     await QueryBySecondaryKey(cluster, useSsl, collection, info, queries);
+                else if (threads != null)
+                    await ReadThroughAggregator(aggregator, collection, info, threads.Value, cacheCapacity);
                 else
                     await ReadData(ids => aggregator.QueryRawDataByPrimaryKey(collection, ids), info.Count);
 
@@ -393,6 +457,153 @@ namespace PerfTest
             await QueryByBatch(query, 100, 100, maxId);
             watch.Stop();
             Console.WriteLine($"Reading 100 times 100 objects took {watch.ElapsedMilliseconds} ms");
+        }
+
+        /// <summary>
+        /// The parallel read through the Aggregator, after configuring its local cache if requested.
+        /// </summary>
+        /// <param name="cacheCapacity">Null: no local cache; 0: the default capacity, sized on the collection.</param>
+        private static async Task ReadThroughAggregator(Aggregator aggregator, string collection,
+            CollectionInformation info, int threads, int? cacheCapacity)
+        {
+            Func<CacheStatistics?>? cacheStatistics = null;
+
+            if (cacheCapacity != null)
+            {
+                var capacity = cacheCapacity > 0 ? cacheCapacity.Value : Math.Max(1, info.Count / DefaultLocalCacheDivisor);
+                aggregator.ConfigureLocalCache(collection, capacity);
+                cacheStatistics = () => aggregator.GetStatistics().GetValueOrDefault(collection);
+
+                Console.WriteLine($"Local cache of {capacity:N0} items ({100.0 * capacity / info.Count:N1}% of the collection)");
+            }
+
+            await ReadDataInParallel(ids => aggregator.QueryRawDataByPrimaryKey(collection, ids), info.Count, threads,
+                cacheStatistics);
+        }
+
+        /// <summary>
+        /// Queries random primary keys from <paramref name="threads"/> concurrent callers, for each batch size: once
+        /// with a single caller as the baseline, then with all of them. Every call uses new random keys. With a
+        /// client free of contention, throughput grows with the callers until the server or the network saturates;
+        /// a speedup well below the number of callers while the client CPU is not saturated points at locking.
+        /// </summary>
+        /// <param name="query">A query by primary keys through the Aggregator, which can be called concurrently.</param>
+        /// <param name="maxId">Items are fed with primary keys 0..count-1, so the collection size gives the key range.</param>
+        /// <param name="cacheStatistics">The local cache's cumulative statistics, if one is used.</param>
+        private static async Task ReadDataInParallel(Func<long[], Task<List<byte[]>>> query, int maxId, int threads,
+            Func<CacheStatistics?>? cacheStatistics)
+        {
+            Console.WriteLine($"Parallel read: {threads} concurrent callers, {ParallelRunSeconds} s per run, " +
+                              $"{Environment.ProcessorCount} logical processors on the client");
+
+            var duration = TimeSpan.FromSeconds(ParallelRunSeconds);
+
+            foreach (var batchSize in ParallelBatchSizes)
+            {
+                await RunParallelReads(query, maxId, batchSize, threads, TimeSpan.FromSeconds(ParallelWarmUpSeconds),
+                    cacheStatistics);
+
+                ParallelReadRun? baseline = null;
+                if (threads > 1)
+                {
+                    baseline = await RunParallelReads(query, maxId, batchSize, 1, duration, cacheStatistics);
+                    baseline.Print(null);
+                }
+
+                var run = await RunParallelReads(query, maxId, batchSize, threads, duration, cacheStatistics);
+                run.Print(baseline);
+            }
+        }
+
+        private sealed record ParallelReadRun(int BatchSize, int Threads, long Calls, TimeSpan Elapsed,
+            double ClientCpuPercent, double[] LatenciesMs, CacheStatistics? Cache)
+        {
+            public double CallsPerSecond => Calls / Elapsed.TotalSeconds;
+
+            public void Print(ParallelReadRun? baseline)
+            {
+                Array.Sort(LatenciesMs);
+                double Percentile(double p) => LatenciesMs[(int)Math.Ceiling(p * LatenciesMs.Length) - 1];
+
+                var callers = Threads == 1 ? "1 caller" : $"{Threads} callers";
+                Console.WriteLine($"Reading {BatchSize} objects per call, {callers}: {Calls:N0} calls in " +
+                                  $"{Elapsed.TotalMilliseconds:N0} ms");
+                Console.WriteLine($"  throughput: {CallsPerSecond:N0} calls/s, {CallsPerSecond * BatchSize:N0} objects/s" +
+                                  (baseline == null
+                                      ? ""
+                                      : $", speedup x{CallsPerSecond / baseline.CallsPerSecond:N2} over 1 caller " +
+                                        $"(ideal x{Threads})"));
+                Console.WriteLine($"  latency per call: p50 {Percentile(0.5):N3} ms, p95 {Percentile(0.95):N3} ms, " +
+                                  $"p99 {Percentile(0.99):N3} ms, max {LatenciesMs[^1]:N3} ms");
+                Console.WriteLine($"  client CPU: {ClientCpuPercent:N0}% of the machine");
+
+                if (Cache is { Calls: > 0 })
+                    Console.WriteLine($"  local cache: {100.0 * Cache.FoundInLocalCache / Cache.Calls:N1}% hits, " +
+                                      $"{Cache.CallsToExternalCache:N0} lookups from the server " +
+                                      $"({Cache.CallsToExternalCache / Elapsed.TotalSeconds:N0}/s)");
+            }
+        }
+
+        /// <summary>
+        /// <paramref name="threads"/> callers, each querying in a loop until <paramref name="duration"/> has
+        /// elapsed. Keys are drawn before each call's timer starts, so latencies measure only the client and server.
+        /// </summary>
+        private static async Task<ParallelReadRun> RunParallelReads(Func<long[], Task<List<byte[]>>> query, int maxId,
+            int batchSize, int threads, TimeSpan duration, Func<CacheStatistics?>? cacheStatistics)
+        {
+            var latencies = new List<double>[threads];
+            var cacheBefore = cacheStatistics?.Invoke();
+
+            var process = Process.GetCurrentProcess();
+            var cpuBefore = process.TotalProcessorTime;
+            var watch = Stopwatch.StartNew();
+
+            var callers = new Task[threads];
+            for (var t = 0; t < threads; t++)
+            {
+                var callerLatencies = latencies[t] = new List<double>(100_000);
+                callers[t] = Task.Run(async () =>
+                {
+                    var ids = new long[batchSize];
+
+                    while (watch.Elapsed < duration)
+                    {
+                        for (var i = 0; i < batchSize; i++)
+                            ids[i] = Random.Shared.NextInt64(maxId);
+
+                        var start = Stopwatch.GetTimestamp();
+                        var result = await query(ids);
+                        callerLatencies.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+
+                        if (result.Count != batchSize)
+                            throw new Exception($"Expected {batchSize} items, but got {result.Count} items");
+                    }
+                });
+            }
+
+            await Task.WhenAll(callers);
+            watch.Stop();
+
+            process.Refresh();
+            var cpu = (process.TotalProcessorTime - cpuBefore).TotalMilliseconds;
+            var cpuPercent = 100 * cpu / (watch.Elapsed.TotalMilliseconds * Environment.ProcessorCount);
+
+            // the cache's statistics are cumulative: this run's share is the difference
+            var cacheAfter = cacheStatistics?.Invoke();
+            CacheStatistics? cache = null;
+            if (cacheAfter != null)
+            {
+                cache = cacheAfter with
+                {
+                    Calls = cacheAfter.Calls - (cacheBefore?.Calls ?? 0),
+                    FoundInLocalCache = cacheAfter.FoundInLocalCache - (cacheBefore?.FoundInLocalCache ?? 0),
+                    CallsToExternalCache = cacheAfter.CallsToExternalCache - (cacheBefore?.CallsToExternalCache ?? 0),
+                    NotFoundInExternalCache = cacheAfter.NotFoundInExternalCache - (cacheBefore?.NotFoundInExternalCache ?? 0)
+                };
+            }
+
+            var all = latencies.SelectMany(l => l).ToArray();
+            return new ParallelReadRun(batchSize, threads, all.Length, watch.Elapsed, cpuPercent, all, cache);
         }
 
         /// <param name="servers">One server, or the replicas of a cluster.</param>
