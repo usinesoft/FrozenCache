@@ -406,10 +406,9 @@ pub(crate) fn decode_batch_payload(payload: &[u8], count: usize) -> Result<Vec<B
         let key_count = usize::try_from(read_i32(item, 0)?).map_err(|_| malformed())?;
         let keys_end = 4 + key_count.checked_mul(8).ok_or_else(malformed)?;
         let key_bytes = item.get(4..keys_end).ok_or_else(malformed)?;
-        let keys = key_bytes
-            .chunks_exact(8)
-            .map(|k| i64::from_le_bytes(k.try_into().unwrap()))
-            .collect();
+        // key_bytes is exactly key_count * 8 bytes long, so there is no remainder
+        let (key_chunks, _) = key_bytes.as_chunks::<8>();
+        let keys = key_chunks.iter().map(|k| i64::from_le_bytes(*k)).collect();
 
         items.push((keys, item[keys_end..].to_vec()));
         offset += 4 + size;
