@@ -330,7 +330,9 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
         try
         {
-            return await pool.Reader.ReadAsync();
+            // no cancellation: a waiting caller is released when the pool loses its connection or is disposed,
+            // both of which complete the channel
+            return await pool.Reader.ReadAsync(CancellationToken.None);
         }
         catch (ChannelClosedException)
         {

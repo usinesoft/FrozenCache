@@ -622,7 +622,7 @@ async fn read_in_parallel(
     callers: usize,
     local_cache: bool,
 ) -> Result<()> {
-    let processors = std::thread::available_parallelism().map_or(1, |p| p.get());
+    let processors = processors();
     println!(
         "Parallel read: {callers} concurrent callers, {} s per run, {processors} logical processors on the client",
         PARALLEL_RUN.as_secs()
@@ -795,7 +795,7 @@ async fn run_parallel_reads(
     let elapsed = watch.elapsed();
     outcome?;
 
-    let processors = std::thread::available_parallelism().map_or(1, |p| p.get());
+    let processors = processors();
     let cpu = process_cpu_time().saturating_sub(cpu_before);
     let client_cpu_percent =
         100.0 * cpu.as_secs_f64() / (elapsed.as_secs_f64() * processors as f64);
@@ -819,6 +819,11 @@ async fn run_parallel_reads(
         latencies_ms,
         cache,
     })
+}
+
+/// Logical processors available to this process (1 if unknown).
+fn processors() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 /// CPU time used by this process so far, user and kernel, on all its threads.

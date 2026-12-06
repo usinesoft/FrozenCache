@@ -45,6 +45,14 @@ namespace PerfTest
         /// </summary>
         private const int DefaultLocalCacheDivisor = 10;
 
+        /// <summary>
+        /// The command line, once parsed.
+        /// </summary>
+        /// <param name="Threads">Concurrent callers of the parallel read; null: the plain read.</param>
+        /// <param name="CacheCapacity">Null: no local cache; 0: the default capacity, sized on the collection.</param>
+        private sealed record RunOptions(string Action, string Collection, int Size, int Queries, int? Threads,
+            int? CacheCapacity, bool UseSsl);
+
         private static readonly string Usage = $"""
             Usage: PerfTest [feed|read|stream|secondary|help] [options]
 
@@ -91,9 +99,24 @@ namespace PerfTest
                 return 0;
             }
 
-            for (int i = 0; i < args.Length; i++)
+            // the position of the next argument: an option taking a value consumes it with NextValue/NextPositive
+            var next = 0;
+
+            string? NextValue() => next < args.Length ? args[next++] : null;
+
+            int? NextPositive()
             {
-                string arg = args[i];
+                if (next < args.Length && int.TryParse(args[next], out var value) && value > 0)
+                {
+                    next++;
+                    return value;
+                }
+                return null;
+            }
+
+            while (next < args.Length)
+            {
+                string arg = args[next++];
 
                 if (!arg.StartsWith("--"))
                 {
@@ -101,46 +124,59 @@ namespace PerfTest
                     continue;
                 }
 
+                bool valid = true;
+
                 switch (arg.ToLowerInvariant())
                 {
                     case "--ssl":
                         useSsl = true;
                         break;
-                    case "--server" when i + 1 < args.Length:
-                        server = args[++i];
+                    case "--server":
+                        server = NextValue();
+                        valid = server != null;
                         break;
-                    case "--servers" when i + 1 < args.Length:
-                        servers = args[++i];
+                    case "--servers":
+                        servers = NextValue();
+                        valid = servers != null;
                         break;
-                    case "--collection" when i + 1 < args.Length:
-                        collection = args[++i];
+                    case "--collection":
+                        var name = NextValue();
+                        valid = name != null;
+                        collection = name ?? collection;
                         break;
-                    case "--size" when i + 1 < args.Length && int.TryParse(args[i + 1], out var parsedSize) && parsedSize > 0:
-                        size = parsedSize;
-                        i++;
+                    case "--size":
+                        var parsedSize = NextPositive();
+                        valid = parsedSize != null;
+                        size = parsedSize ?? size;
                         break;
-                    case "--queries" when i + 1 < args.Length && int.TryParse(args[i + 1], out var parsedQueries) && parsedQueries > 0:
-                        queries = parsedQueries;
-                        i++;
+                    case "--queries":
+                        var parsedQueries = NextPositive();
+                        valid = parsedQueries != null;
+                        queries = parsedQueries ?? queries;
                         break;
-                    case "--threads" when i + 1 < args.Length && int.TryParse(args[i + 1], out var parsedThreads) && parsedThreads > 0:
-                        threads = parsedThreads;
-                        i++;
+                    case "--threads":
+                        threads = NextPositive();
+                        valid = threads != null;
                         break;
                     case "--localcache":
+                        // the capacity is optional: only a number following the option is taken as one
                         localCache = true;
-                        if (i + 1 < args.Length && int.TryParse(args[i + 1], out var parsedCapacity))
+                        if (next < args.Length && int.TryParse(args[next], out _))
                         {
-                            if (parsedCapacity <= 0)
-                                goto default;
-                            localCacheCapacity = parsedCapacity;
-                            i++;
+                            localCacheCapacity = NextPositive();
+                            valid = localCacheCapacity != null;
                         }
                         break;
                     default:
-                        Console.WriteLine($"Invalid or incomplete option: {arg}");
-                        Console.WriteLine(Usage);
-                        return 1;
+                        valid = false;
+                        break;
+                }
+
+                if (!valid)
+                {
+                    Console.WriteLine($"Invalid or incomplete option: {arg}");
+                    Console.WriteLine(Usage);
+                    return 1;
                 }
             }
 
@@ -180,7 +216,8 @@ namespace PerfTest
                 Console.WriteLine($"Action:{action}, Servers:{string.Join("+", cluster.Select(Address))}, " +
                                   $"Collection:{collection}, Ssl:{useSsl}");
 
-                return await RunOnCluster(action, cluster, useSsl, collection, size, queries, threads, cacheCapacity);
+                return await RunOnCluster(
+                    new RunOptions(action, collection, size, queries, threads, cacheCapacity, useSsl), cluster);
             }
 
             server ??= DefaultServer;
@@ -289,11 +326,12 @@ namespace PerfTest
         private static string Address((string Host, int Port) server) => $"{server.Host}:{server.Port}";
 
         /// <summary>
-        /// The same actions on a cluster of replicas, through the Aggregator (without local cache).
+        /// The same actions on a cluster of replicas, through the Aggregator.
         /// </summary>
-        private static async Task<int> RunOnCluster(string action, (string Host, int Port)[] cluster, bool useSsl,
-            string collection, int size, int queries, int? threads, int? cacheCapacity)
+        private static async Task<int> RunOnCluster(RunOptions options, (string Host, int Port)[] cluster)
         {
+            var (action, collection, size, queries, threads, cacheCapacity, useSsl) = options;
+
             try
             {
                 // certificate validation is skipped, as for a single server; with --threads, at least one
