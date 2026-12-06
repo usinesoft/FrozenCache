@@ -46,13 +46,15 @@ namespace PerfTest
         private const int DefaultLocalCacheDivisor = 10;
 
         private static readonly string Usage = $"""
-            Usage: PerfTest [feed|read|stream|secondary] [options]
+            Usage: PerfTest [feed|read|stream|secondary|help] [options]
 
               feed       create the collection (if needed) and feed a new version named after the current time (UTC, yyyyMMdd_HHmmss)
-              read       query random primary keys in batches of 1, 5, 10 and 100 (default action)
+              read       query random primary keys in batches of 1, 5, 10 and 100 (default action); with --threads,
+                         from concurrent callers, and with --localCache, through the local cache
               stream     stream the whole collection (from one replica with --servers)
               secondary  query random secondary key values through the Aggregator, sequentially then {Concurrency} at a time;
                          each value matches about size/{SecondaryKeyGroups} items
+              help       print this help (also --help, -h, -?)
 
             Options:
               --server <host:port>          server to connect to (default {DefaultServer})
@@ -82,6 +84,12 @@ namespace PerfTest
             bool localCache = false;
             int? localCacheCapacity = null;
             bool useSsl = false;
+
+            if (args.Any(a => a.ToLowerInvariant() is "help" or "--help" or "-h" or "-?" or "/?"))
+            {
+                Console.WriteLine(Usage);
+                return 0;
+            }
 
             for (int i = 0; i < args.Length; i++)
             {
