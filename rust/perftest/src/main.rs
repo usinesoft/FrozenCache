@@ -24,6 +24,17 @@ const SECONDARY_KEY_GROUPS: i64 = 1000;
 /// Concurrent queries in the parallel secondary-key run, and connections per server.
 const CONCURRENCY: usize = 8;
 
+/// Duration of each measured run of the parallel read (--threads), after a warm-up of `PARALLEL_WARM_UP`.
+const PARALLEL_RUN: Duration = Duration::from_secs(5);
+const PARALLEL_WARM_UP: Duration = Duration::from_secs(1);
+
+/// Keys per call in the parallel read.
+const PARALLEL_BATCH_SIZES: [usize; 3] = [1, 10, 100];
+
+/// Default capacity of the local cache (--localCache), as a fraction of the collection: with random keys, most
+/// lookups miss and go to the server.
+const DEFAULT_LOCAL_CACHE_DIVISOR: usize = 10;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "perftest",
@@ -32,9 +43,9 @@ const CONCURRENCY: usize = 8;
 )]
 struct Args {
     /// feed: create the collection (if needed) and feed a new version named after the current time
-    /// (UTC, yyyyMMdd_HHmmss); read: query random primary keys in batches of 1, 5, 10 and 100; stream: stream the
-    /// whole collection; secondary: query random secondary key values through the Aggregator, sequentially then 8
-    /// at a time
+    /// (UTC, yyyyMMdd_HHmmss); read: query random primary keys in batches of 1, 5, 10 and 100 (with --threads, from
+    /// concurrent callers, and with --localCache, through the local cache); stream: stream the whole collection;
+    /// secondary: query random secondary key values through the Aggregator, sequentially then 8 at a time
     #[arg(value_enum, default_value_t = Action::Read)]
     action: Action,
 
@@ -59,9 +70,40 @@ struct Args {
     #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..))]
     queries: u32,
 
+    /// Read only: query from this many concurrent callers through the Aggregator, for 5 s per batch size (1, 10,
+    /// 100 keys per call), after a baseline with 1 caller; each pool gets at least one connection per caller
+    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
+    threads: Option<u32>,
+
+    /// Read only: query through the Aggregator's local cache of this many items (default 1/10 of the collection,
+    /// so that most lookups miss); with --threads, or else with a single caller
+    #[arg(
+        long = "localCache",
+        alias = "localcache",
+        value_name = "CAPACITY",
+        num_args = 0..=1,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    local_cache: Option<Option<u32>>,
+
     /// Connect over TLS (the server certificate is not validated)
     #[arg(long)]
     ssl: bool,
+}
+
+impl Args {
+    /// Concurrent callers of the parallel read, if there is one: --threads, or 1 with --localCache alone (the
+    /// local cache lives in the Aggregator, which the parallel read goes through).
+    fn parallel_callers(&self) -> Option<usize> {
+        self.threads
+            .map(|threads| threads as usize)
+            .or(self.local_cache.map(|_| 1))
+    }
+
+    /// Connections per server: at least one per concurrent caller, so that callers never wait for a free one.
+    fn pool_capacity(&self) -> usize {
+        CONCURRENCY.max(self.parallel_callers().unwrap_or(1))
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
@@ -75,6 +117,11 @@ enum Action {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
+
+    if (args.threads.is_some() || args.local_cache.is_some()) && args.action != Action::Read {
+        println!("--threads and --localCache apply only to the read action");
+        return ExitCode::FAILURE;
+    }
 
     // certificate validation is skipped: this tool is meant to run against local/dev servers, typically using a
     // self-signed certificate
@@ -209,12 +256,28 @@ async fn run_on_server(
             let Some(info) = non_empty_collection(&mut connector, &args.collection).await? else {
                 return Ok(true);
             };
-            if args.action == Action::Read {
-                read(Target::Server(&mut connector), &args.collection, &info).await?;
-            } else {
+            if args.action == Action::Secondary {
                 let aggregator =
-                    Aggregator::connect(&[(host, port)], aggregator_options(options)).await?;
+                    Aggregator::connect(&[(host, port)], aggregator_options(options, CONCURRENCY))
+                        .await?;
                 secondary(&aggregator, &args.collection, &info, args.queries as usize).await?;
+            } else if let Some(callers) = args.parallel_callers() {
+                // a Connector serves one call at a time: concurrent callers go through the Aggregator
+                let aggregator = Aggregator::connect(
+                    &[(host, port)],
+                    aggregator_options(options, args.pool_capacity()),
+                )
+                .await?;
+                read_through_aggregator(
+                    &aggregator,
+                    &args.collection,
+                    &info,
+                    callers,
+                    args.local_cache,
+                )
+                .await?;
+            } else {
+                read(Target::Server(&mut connector), &args.collection, &info).await?;
             }
         }
     }
@@ -248,9 +311,9 @@ async fn non_empty_collection(
 
 // --- a cluster, through the Aggregator ---
 
-fn aggregator_options(connect: ConnectOptions) -> AggregatorOptions {
+fn aggregator_options(connect: ConnectOptions, pool_capacity: usize) -> AggregatorOptions {
     AggregatorOptions {
-        pool_capacity: CONCURRENCY,
+        pool_capacity,
         connect,
         ..Default::default()
     }
@@ -261,7 +324,9 @@ async fn run_on_cluster(
     cluster: &[(String, u16)],
     options: ConnectOptions,
 ) -> Result<bool> {
-    let aggregator = Aggregator::connect(cluster, aggregator_options(options)).await?;
+    // with --threads, at least one connection per concurrent caller, so that callers never wait for a free one
+    let aggregator =
+        Aggregator::connect(cluster, aggregator_options(options, args.pool_capacity())).await?;
 
     if args.action == Action::Feed {
         let connected = aggregator.replicas().iter().filter(|r| r.connected).count();
@@ -299,7 +364,19 @@ async fn run_on_cluster(
     };
 
     match args.action {
-        Action::Read => read(Target::Cluster(&aggregator), &args.collection, &info).await?,
+        Action::Read => match args.parallel_callers() {
+            Some(callers) => {
+                read_through_aggregator(
+                    &aggregator,
+                    &args.collection,
+                    &info,
+                    callers,
+                    args.local_cache,
+                )
+                .await?
+            }
+            None => read(Target::Cluster(&aggregator), &args.collection, &info).await?,
+        },
         Action::Secondary => {
             secondary(&aggregator, &args.collection, &info, args.queries as usize).await?
         }
@@ -501,6 +578,295 @@ async fn query_by_batch(
     Ok(())
 }
 
+/// The parallel read through the Aggregator, after configuring its local cache if requested (`Some(None)`: the
+/// default capacity, sized on the collection).
+async fn read_through_aggregator(
+    aggregator: &Aggregator,
+    collection: &str,
+    info: &CollectionInformation,
+    callers: usize,
+    local_cache: Option<Option<u32>>,
+) -> Result<()> {
+    let count = info.count.max(0) as usize;
+
+    if let Some(capacity) = local_cache {
+        let capacity = capacity
+            .map(|c| c as usize)
+            .unwrap_or((count / DEFAULT_LOCAL_CACHE_DIVISOR).max(1));
+        aggregator.configure_local_cache(collection, capacity);
+        println!(
+            "Local cache of {} items ({:.1}% of the collection)",
+            grouped(capacity as u64),
+            100.0 * capacity as f64 / count as f64
+        );
+    }
+
+    read_in_parallel(
+        aggregator,
+        collection,
+        count as u64,
+        callers,
+        local_cache.is_some(),
+    )
+    .await
+}
+
+/// Queries random primary keys from `callers` concurrent callers, for each batch size: once with a single caller
+/// as the baseline, then with all of them. Every call uses new random keys. With a client free of contention,
+/// throughput grows with the callers until the server or the network saturates; a speedup well below the number
+/// of callers while the client CPU is not saturated points at locking.
+async fn read_in_parallel(
+    aggregator: &Aggregator,
+    collection: &str,
+    max_id: u64,
+    callers: usize,
+    local_cache: bool,
+) -> Result<()> {
+    let processors = std::thread::available_parallelism().map_or(1, |p| p.get());
+    println!(
+        "Parallel read: {callers} concurrent callers, {} s per run, {processors} logical processors on the client",
+        PARALLEL_RUN.as_secs()
+    );
+
+    for batch_size in PARALLEL_BATCH_SIZES {
+        let run = |callers, duration| {
+            run_parallel_reads(
+                aggregator,
+                collection,
+                max_id,
+                batch_size,
+                callers,
+                duration,
+                local_cache,
+            )
+        };
+
+        run(callers, PARALLEL_WARM_UP).await?;
+
+        let baseline = if callers > 1 {
+            let baseline = run(1, PARALLEL_RUN).await?;
+            baseline.print(None);
+            Some(baseline)
+        } else {
+            None
+        };
+
+        run(callers, PARALLEL_RUN).await?.print(baseline.as_ref());
+    }
+    Ok(())
+}
+
+/// This run's share of the local cache's (cumulative) statistics.
+#[derive(Clone, Copy)]
+struct CacheRun {
+    calls: u64,
+    found_in_local_cache: u64,
+    calls_to_server: u64,
+}
+
+struct ParallelReadRun {
+    batch_size: usize,
+    callers: usize,
+    calls: u64,
+    elapsed: Duration,
+    client_cpu_percent: f64,
+    latencies_ms: Vec<f64>,
+    cache: Option<CacheRun>,
+}
+
+impl ParallelReadRun {
+    fn calls_per_second(&self) -> f64 {
+        self.calls as f64 / self.elapsed.as_secs_f64()
+    }
+
+    fn print(&self, baseline: Option<&ParallelReadRun>) {
+        let mut latencies = self.latencies_ms.clone();
+        latencies.sort_by(f64::total_cmp);
+        let percentile =
+            |p: f64| latencies[((p * latencies.len() as f64).ceil() as usize).max(1) - 1];
+
+        let callers = if self.callers == 1 {
+            "1 caller".to_owned()
+        } else {
+            format!("{} callers", self.callers)
+        };
+        println!(
+            "Reading {} objects per call, {callers}: {} calls in {} ms",
+            self.batch_size,
+            grouped(self.calls),
+            grouped(self.elapsed.as_millis() as u64)
+        );
+
+        let rate = self.calls_per_second();
+        let speedup = baseline.map_or(String::new(), |baseline| {
+            format!(
+                ", speedup x{:.2} over 1 caller (ideal x{})",
+                rate / baseline.calls_per_second(),
+                self.callers
+            )
+        });
+        println!(
+            "  throughput: {} calls/s, {} objects/s{speedup}",
+            grouped(rate.round() as u64),
+            grouped((rate * self.batch_size as f64).round() as u64)
+        );
+        println!(
+            "  latency per call: p50 {:.3} ms, p95 {:.3} ms, p99 {:.3} ms, max {:.3} ms",
+            percentile(0.5),
+            percentile(0.95),
+            percentile(0.99),
+            latencies.last().copied().unwrap_or_default()
+        );
+        println!(
+            "  client CPU: {}% of the machine",
+            self.client_cpu_percent.round()
+        );
+
+        if let Some(cache) = self.cache.filter(|c| c.calls > 0) {
+            println!(
+                "  local cache: {:.1}% hits, {} lookups from the server ({}/s)",
+                100.0 * cache.found_in_local_cache as f64 / cache.calls as f64,
+                grouped(cache.calls_to_server),
+                grouped((cache.calls_to_server as f64 / self.elapsed.as_secs_f64()).round() as u64)
+            );
+        }
+    }
+}
+
+/// `callers` concurrent callers, each querying in a loop until `duration` has elapsed. Keys are drawn before each
+/// call's timer starts, so latencies measure only the client and the server.
+async fn run_parallel_reads(
+    aggregator: &Aggregator,
+    collection: &str,
+    max_id: u64,
+    batch_size: usize,
+    callers: usize,
+    duration: Duration,
+    local_cache: bool,
+) -> Result<ParallelReadRun> {
+    let cache_statistics = || {
+        local_cache
+            .then(|| aggregator.local_cache_statistics().get(collection).copied())
+            .flatten()
+    };
+    let cache_before = cache_statistics();
+    let cpu_before = process_cpu_time();
+    let watch = Instant::now();
+
+    let tasks: Vec<_> = (0..callers)
+        .map(|_| {
+            let (aggregator, collection) = (aggregator.clone(), collection.to_owned());
+            tokio::spawn(async move {
+                let mut rng = Rng::from_time();
+                let mut ids = vec![0i64; batch_size];
+                let mut latencies = Vec::with_capacity(100_000);
+
+                while watch.elapsed() < duration {
+                    for id in ids.iter_mut() {
+                        *id = rng.below(max_id) as i64;
+                    }
+
+                    let start = Instant::now();
+                    let result = aggregator
+                        .query_raw_by_primary_key(&collection, &ids)
+                        .await?;
+                    latencies.push(start.elapsed().as_secs_f64() * 1000.0);
+
+                    if result.len() != batch_size {
+                        return Err(Error::Protocol(format!(
+                            "Expected {batch_size} items, but got {} items",
+                            result.len()
+                        )));
+                    }
+                }
+                Ok(latencies)
+            })
+        })
+        .collect();
+
+    let mut latencies_ms = vec![];
+    let mut outcome = Ok(());
+    for task in tasks {
+        match task.await.expect("query task panicked") {
+            Ok(latencies) => latencies_ms.extend(latencies),
+            Err(e) => outcome = outcome.and(Err(e)),
+        }
+    }
+    let elapsed = watch.elapsed();
+    outcome?;
+
+    let processors = std::thread::available_parallelism().map_or(1, |p| p.get());
+    let cpu = process_cpu_time().saturating_sub(cpu_before);
+    let client_cpu_percent =
+        100.0 * cpu.as_secs_f64() / (elapsed.as_secs_f64() * processors as f64);
+
+    // the cache's statistics are cumulative: this run's share is the difference
+    let cache = cache_statistics().map(|after| {
+        let before = cache_before.unwrap_or_default();
+        CacheRun {
+            calls: after.calls - before.calls,
+            found_in_local_cache: after.found_in_local_cache - before.found_in_local_cache,
+            calls_to_server: after.calls_to_server - before.calls_to_server,
+        }
+    });
+
+    Ok(ParallelReadRun {
+        batch_size,
+        callers,
+        calls: latencies_ms.len() as u64,
+        elapsed,
+        client_cpu_percent,
+        latencies_ms,
+        cache,
+    })
+}
+
+/// CPU time used by this process so far, user and kernel, on all its threads.
+#[cfg(windows)]
+fn process_cpu_time() -> Duration {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing, and the four pointers are to
+    // FILETIME values that live for the whole call
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return Duration::ZERO;
+    }
+
+    // FILETIME counts 100 ns intervals
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
+/// CPU time used by this process so far, user and system, on all its threads.
+#[cfg(unix)]
+fn process_cpu_time() -> Duration {
+    // SAFETY: getrusage only writes the rusage it is given, zero-initialized here (all its fields are integers)
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return Duration::ZERO;
+        }
+        usage
+    };
+    let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
 /// Counts streamed documents, with a dot every 100,000.
 #[derive(Default)]
 struct Progress {
@@ -670,7 +1036,51 @@ async fn run_secondary(
 
 #[cfg(test)]
 mod tests {
-    use super::{grouped, parse_server, parse_servers};
+    use super::{Action, Args, CONCURRENCY, grouped, parse_server, parse_servers};
+    use clap::Parser;
+
+    fn parse(line: &str) -> Args {
+        Args::try_parse_from(line.split_whitespace()).expect("valid command line")
+    }
+
+    #[test]
+    fn parallel_read_options() {
+        let args = parse("perftest read");
+        assert_eq!(args.parallel_callers(), None);
+        assert_eq!(args.pool_capacity(), CONCURRENCY);
+
+        let args = parse("perftest read --threads 20");
+        assert_eq!(args.parallel_callers(), Some(20));
+        assert_eq!(
+            args.pool_capacity(),
+            20,
+            "at least one connection per caller"
+        );
+        assert_eq!(args.local_cache, None);
+
+        let args = parse("perftest read --localCache");
+        assert_eq!(args.local_cache, Some(None), "default capacity");
+        assert_eq!(
+            args.parallel_callers(),
+            Some(1),
+            "the local cache alone means 1 caller"
+        );
+
+        let args = parse("perftest read --threads 4 --localCache 5000");
+        assert_eq!(args.local_cache, Some(Some(5000)));
+        assert_eq!(args.parallel_callers(), Some(4));
+        assert_eq!(args.pool_capacity(), CONCURRENCY);
+
+        // the same spellings as the .NET PerfTest, which ignores case
+        assert_eq!(
+            parse("perftest --localcache 10").local_cache,
+            Some(Some(10))
+        );
+        assert_eq!(parse("perftest --threads 2").action, Action::Read);
+
+        assert!(Args::try_parse_from(["perftest", "--threads", "0"]).is_err());
+        assert!(Args::try_parse_from(["perftest", "--localCache", "0"]).is_err());
+    }
 
     #[test]
     fn digit_grouping() {

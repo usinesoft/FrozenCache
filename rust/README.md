@@ -173,13 +173,19 @@ The same command line and output as the .NET PerfTest, so both can be run agains
 
 ```text
 perftest [feed|read|stream|secondary] [--server host:port | --servers host1:port1+host2:port2+...]
-         [--collection name] [--size count] [--queries count] [--ssl]
+         [--collection name] [--size count] [--queries count] [--threads count] [--localCache [capacity]] [--ssl]
 ```
 
 ```bash
 cargo run --release -p perftest -- feed --server localhost:5123 --size 2000000
 cargo run --release -p perftest -- secondary --servers cache-01:5123+cache-02:5123 --queries 1000
+cargo run --release -p perftest -- read --threads 10 --localCache
 ```
+
+`read --threads n` queries from n concurrent callers through the Aggregator, 5 s per batch size (1, 10 and 100
+keys per call) after a 1-caller baseline, and reports throughput, latency percentiles, client CPU and the speedup
+over 1 caller; `--localCache [capacity]` goes through the local cache (default 1/10 of the collection) and adds
+its hit rate. Each pool gets at least one connection per caller. `perftest --help` lists every option.
 
 With `--servers`, every action goes through the Aggregator: `feed` feeds every replica, `read`, `stream` and
 `secondary` spread across them, and each run starts by listing what every replica reports for the collection.
