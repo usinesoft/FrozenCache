@@ -1,17 +1,41 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+
+    <PackageId>FrozenCache.Client</PackageId>
+    <Description>Client for the FrozenCache server, a feed-and-read cache of immutable, versioned collections: feeds and queries across replicas, typed collections, connection pooling with automatic reconnection, and an optional local LRU cache.</Description>
   </PropertyGroup>
+
+  <Import Project="../Packaging.props" />
 
   <ItemGroup>
     <PackageReference Include="MessagePack" Version="4.0.0" />
+    <!-- a dependency of Messages, which is inside this package: declared here so that the package depends on it -->
+    <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.9" />
   </ItemGroup>
 
+  <!--
+    Messages (the wire protocol) is not a package of its own: its assembly goes into this package, next to
+    CacheClient's, instead of becoming a dependency on a "Messages" package (that id belongs to someone else on
+    nuget.org). Keep its package references above in step with Messages.csproj.
+  -->
   <ItemGroup>
-    <ProjectReference Include="..\Messages\Messages.csproj" />
+    <ProjectReference Include="..\Messages\Messages.csproj" PrivateAssets="all" />
   </ItemGroup>
+
+  <PropertyGroup>
+    <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);IncludeMessagesInPackage</TargetsForTfmSpecificBuildOutput>
+  </PropertyGroup>
+
+  <Target Name="IncludeMessagesInPackage" DependsOnTargets="BuildOnlySettings;ResolveReferences">
+    <ItemGroup>
+      <!-- Messages.dll and its documentation file in lib/<tfm>; its .pdb goes to the symbols package -->
+      <BuildOutputInPackage Include="@(ReferenceCopyLocalPaths)"
+                            Condition="'%(ReferenceCopyLocalPaths.ReferenceSourceTarget)' == 'ProjectReference'" />
+    </ItemGroup>
+  </Target>
 
 </Project>

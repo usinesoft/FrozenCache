@@ -11,7 +11,7 @@ the same version names, so a collection can be fed and read by both clients.
 
 ```toml
 [dependencies]
-frozencache-client = { path = "path/to/FrozenCache/rust/frozencache-client" }
+frozencache-client = "1"   # the version of the server
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

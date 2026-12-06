@@ -1,0 +1,37 @@
+<Project>
+  <!--
+    NuGet packaging of the client libraries, imported by CacheClient only (the server, tools and tests are not
+    packaged; Messages is shipped inside FrozenCache.Client). CacheClient sets its PackageId and Description, and
+    has its own README.md for nuget.org.
+
+    The version is given when packing: release.yml packs with -p:Version=<release version>, the same version as
+    the GitHub release and the Rust crate. A local "dotnet pack" gives 0.0.0-dev, never to be pushed.
+  -->
+  <PropertyGroup>
+    <Version>0.0.0-dev</Version>
+    <IsPackable>true</IsPackable>
+    <Authors>usinesoft</Authors>
+    <Copyright>Copyright (c) 2025 usinesoft</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/usinesoft/FrozenCache</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/usinesoft/FrozenCache</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>frozencache;cache;key-value;read-cache;client;tcp</PackageTags>
+
+    <!-- the doc comments, for IntelliSense; members without one are not reported -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <!-- debugging into the package: symbols on nuget.org's symbol server, sources from GitHub (SourceLink) -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

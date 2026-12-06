@@ -3,8 +3,11 @@ name = "perftest"
 description = "Load/perf test for a FrozenCache server, the Rust counterpart of the .NET PerfTest"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+# a tool, distributed in the release packages (build-package.ps1), not on crates.io
+publish = false
 
 [dependencies]
 frozencache-client = { workspace = true }

@@ -3,8 +3,14 @@ name = "frozencache-client"
 description = "Rust client for the FrozenCache server (wire-compatible with the .NET CacheClient)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/frozencache-client"
+readme = "README.md"
+keywords = ["cache", "frozencache", "client", "key-value", "async"]
+categories = ["caching", "network-programming", "asynchronous", "database"]
 
 [dependencies]
 tokio = { workspace = true, features = ["sync"] }

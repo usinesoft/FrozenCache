@@ -12,6 +12,8 @@ namespace CacheClient.LocalCache;
 /// <param name="fetchFunc">
 ///     Fetches one item from the external source; null (or an item without documents) if it doesn't exist there.
 /// </param>
+/// <param name="evictionLimit">Number of keys above which the least recently used ones are evicted.</param>
+/// <param name="evictionCount">Number of keys evicted at once, so that eviction doesn't run on every new key.</param>
 public class LruLocalCache(Func<long, Task<CachedItem?>> fetchFunc, int evictionLimit = 1_000_000, int evictionCount = 100)
 {
     private readonly LruCachePolicy _evictionPolicy = new(evictionLimit, evictionCount);

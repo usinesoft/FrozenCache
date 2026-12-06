@@ -3,10 +3,14 @@ resolver = "3"
 members = ["frozencache-client", "perftest"]
 
 [workspace.package]
+# set from the release version when publishing (.github/workflows/release.yml), like the .NET package's
 version = "0.1.0"
 edition = "2024"
+# slice::as_chunks
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/usinesoft/FrozenCache"
+homepage = "https://github.com/usinesoft/FrozenCache"
 
 [workspace.dependencies]
 frozencache-client = { path = "frozencache-client" }

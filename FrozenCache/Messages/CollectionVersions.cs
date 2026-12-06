@@ -37,6 +37,6 @@ public class CollectionInformation
     public int MaxObjectsPerSegment { get; set; }
 
     [Key(6)]
-    public string Name { get; set; }
+    public string Name { get; set; } = string.Empty;
 
 }

@@ -198,14 +198,17 @@ dotnet dev-certs https -ep C:\FrozenCache\dev-cert.pfx -p <password>
 
 ### 2. Reference the client
 
-Add a project reference to `FrozenCache/CacheClient/CacheClient.csproj`. The typed examples below
-use [MessagePack](https://github.com/MessagePack-CSharp/MessagePack-CSharp) for serialization, but
-any serializer works.
+Install the [`FrozenCache.Client`](https://www.nuget.org/packages/FrozenCache.Client) package
+(.NET 8 or later), of the same version as the server. The typed examples below use
+[MessagePack](https://github.com/MessagePack-CSharp/MessagePack-CSharp) for serialization, but any
+serializer works.
 
 ```bash
-dotnet add reference path/to/FrozenCache/CacheClient/CacheClient.csproj
+dotnet add package FrozenCache.Client
 dotnet add package MessagePack
 ```
+
+To work on the client itself, reference `FrozenCache/CacheClient/CacheClient.csproj` instead.
 
 ### 3. Feed and query
 
@@ -621,6 +624,13 @@ GitHub releases contain three packages:
 Each package contains a `FrozenCache/` (server) and a `PerfTest/` directory. The portable build
 is started with `dotnet FrozenCache.dll`.
 
+The release workflow (`release.yml`, run by hand with the version) also publishes the clients with
+the same version: [`FrozenCache.Client`](https://www.nuget.org/packages/FrozenCache.Client) on
+nuget.org (the `CacheClient` and `Messages` assemblies, for .NET 8 and 10, with symbols and
+SourceLink) and [`frozencache-client`](https://crates.io/crates/frozencache-client) on crates.io.
+It needs the repository secrets `NUGET_API_KEY` and `CARGO_REGISTRY_TOKEN`; untick "Publish the
+clients" to release the server alone.
+
 ### Building a package locally
 
 `build-package.ps1` (repository root) publishes the server and PerfTest as Native AOT, Release,
@@ -733,7 +743,8 @@ to profile protocol and serialization overhead in isolation from storage.
 
 [`rust/`](rust) contains a Rust client, wire-compatible with this server: the `Connector`, the
 `Aggregator` (replicas, typed collections, local cache), and a Rust PerfTest with the same command
-line and output as the .NET one. See [rust/README.md](rust/README.md).
+line and output as the .NET one. The client is published on crates.io as
+[`frozencache-client`](https://crates.io/crates/frozencache-client). See [rust/README.md](rust/README.md).
 
 ---
 

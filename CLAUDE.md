@@ -40,8 +40,16 @@ Reports land in `coverage/` (git-ignored) as `UnitTests.coverage.<format>.<times
 timestamp even with a prefix, so consumers must use a wildcard (e.g. `coverage/*.opencover.*.xml`). OpenCover is the
 format SonarQube's C# analyzer reads. Only assemblies referenced by `UnitTests` are measured, so the `FrozenCache`
 exe and the tools are absent. CI collects coverage on the Debug leg and uploads it as the `coverage` artifact.
-Test targets `net10.0`; other projects multi-target `net8.0;net10.0`. `PersistentStore` and `ProfilingTool` use
-`AllowUnsafeBlocks` (memory-mapped file pointer access).
+`Messages` and `CacheClient` multi-target `net8.0;net10.0` (they are the client NuGet package); the other projects
+target `net10.0`. `PersistentStore` and `ProfilingTool` use `AllowUnsafeBlocks` (memory-mapped file pointer access).
+
+The .NET client ships as one NuGet package, `FrozenCache.Client` (`dotnet pack FrozenCache/CacheClient/CacheClient.csproj`):
+`Messages` is not a package of its own (the id `Messages` is someone else's on nuget.org) but a `PrivateAssets="all"`
+project reference whose assembly `CacheClient.csproj` puts into the package (target `IncludeMessagesInPackage`), so
+`CacheClient.csproj` must repeat `Messages`' package references. Shared package metadata, symbols and SourceLink are in
+`FrozenCache/Packaging.props`, imported by `CacheClient` only. The Rust `frozencache-client` crate is published from
+`rust/` (`perftest` has `publish = false`). `release.yml` publishes both with the release's version (`-p:Version`, and the
+`[workspace.package]` version rewritten), so the version numbers in the repository (`0.0.0-dev`, `0.1.0`) are never released.
 
 `build-package.ps1` (repo root; Windows PowerShell 5.1 or `pwsh`) publishes the server and PerfTest as Native AOT
 Release for the current OS, as CI's `publish-aot` job does, builds the Rust `perftest` (`cargo build --release`;
