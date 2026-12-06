@@ -11,7 +11,12 @@ namespace CacheClient;
 /// <summary>
 /// Aggregates multiple connectors to different replicas of the cache server.
 /// </summary>
-public class Aggregator
+/// <remarks>
+/// Dispose it when done: each replica's pool keeps its connections open and runs a watchdog that pings the server,
+/// and reconnects to it, until disposed. Calls made after disposal fail with <see cref="InvalidOperationException"/>,
+/// as when no replica is connected.
+/// </remarks>
+public class Aggregator : IDisposable, IAsyncDisposable
 {
     private readonly List<ConnectorPool> _pools = [];
 
@@ -156,12 +161,21 @@ public class Aggregator
         ArgumentNullException.ThrowIfNull(servers);
         if (servers.Length == 0) throw new ArgumentException("At least one server must be specified", nameof(servers));
 
-        foreach (var (server, port) in servers)
+        try
         {
-            var pool = new ConnectorPool(capacity, server, port, watchDogFrequencyInMilliseconds,
-                useSsl, validateServerCertificate);
-            pool.NewVersion += OnPoolNewVersion;
-            _pools.Add(pool);
+            foreach (var (server, port) in servers)
+            {
+                var pool = new ConnectorPool(capacity, server, port, watchDogFrequencyInMilliseconds,
+                    useSsl, validateServerCertificate);
+                pool.NewVersion += OnPoolNewVersion;
+                _pools.Add(pool);
+            }
+        }
+        catch
+        {
+            // an invalid address after valid ones: the pools already created would run their watchdogs forever
+            DisposePools();
+            throw;
         }
 
         // each pool has already established its own version baseline by the time its constructor returns
@@ -789,5 +803,52 @@ public class Aggregator
 
 
         return result;
+    }
+
+    private int _disposed;
+
+    /// <summary>
+    /// Stops every replica's watchdog and closes its idle connections. A connection in use by a running call is
+    /// closed when that call gives it back.
+    /// </summary>
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await DisposeAsyncCore().ConfigureAwait(false);
+        Dispose(false);
+        GC.SuppressFinalize(this);
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+            DisposePools();
+    }
+
+    protected virtual async ValueTask DisposeAsyncCore()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        // concurrently: each waits for its watchdog, which may be in the middle of connecting to a server
+        await Task.WhenAll(_pools.Select(p =>
+        {
+            p.NewVersion -= OnPoolNewVersion;
+            return p.DisposeAsync().AsTask();
+        })).ConfigureAwait(false);
+    }
+
+    private void DisposePools()
+    {
+        foreach (var pool in _pools)
+        {
+            pool.NewVersion -= OnPoolNewVersion;
+            pool.Dispose();
+        }
     }
 }

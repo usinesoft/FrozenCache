@@ -83,7 +83,7 @@ public class MultiServerIntegrationTest
     {
         var servers = _servers.Select(s => ("localhost", s.Port)).ToArray();
 
-        var aggregator = new Aggregator(3, servers);
+        using var aggregator = new Aggregator(3, servers);
 
         await aggregator.DeclareCollection("invoices", "id");
 

@@ -126,7 +126,7 @@ public class TcpServerTest
 
         var dynamicPort = server.Port;
 
-        var pool = new ConnectorPool(10, "localhost", server.Port, 10);
+        using var pool = new ConnectorPool(10, "localhost", server.Port, 10);
 
         
 
@@ -152,6 +152,8 @@ public class TcpServerTest
         await Task.Delay(5000);
 
         Assert.That(pool.IsConnected, Is.True, "Pool should automatically reconnect to the server");
+
+        await server2.StopAsync(CancellationToken.None).ConfigureAwait(false);
 
     }
 

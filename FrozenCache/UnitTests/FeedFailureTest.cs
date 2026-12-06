@@ -117,7 +117,7 @@ public class FeedFailureTest
         _stores[0].CreateCollection(new CollectionMetadata("products", "id", "category"));
         _stores[1].CreateCollection(new CollectionMetadata("products", "id"));
 
-        var aggregator = new Aggregator(2, false, true, 600_000,
+        using var aggregator = new Aggregator(2, false, true, 600_000,
             ("localhost", _servers[0].Port), ("localhost", _servers[1].Port));
         aggregator.RegisterTypedCollection<Product>("products",
             p => MessagePackSerializer.Serialize(p),
@@ -162,7 +162,7 @@ public class FeedFailureTest
     public async Task DeclareAndDropReturnTheirConnectionsToThePool()
     {
         // two connections per server: before the fix, the third declare waited forever for a connection
-        var aggregator = new Aggregator(2, false, true, 600_000, ("localhost", _servers[0].Port));
+        using var aggregator = new Aggregator(2, false, true, 600_000, ("localhost", _servers[0].Port));
 
         var calls = Task.Run(async () =>
         {

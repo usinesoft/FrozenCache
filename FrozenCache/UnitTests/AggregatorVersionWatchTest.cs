@@ -51,7 +51,7 @@ public class AggregatorVersionWatchTest
         _store.CreateCollection(new CollectionMetadata("persons", "id"));
         _store.FeedCollection("persons", "v001", [new Item(Encoding.UTF8.GetBytes("v1-data"), 1)]);
 
-        var aggregator = new Aggregator(2, false, true, 200, ("localhost", _server!.Port));
+        using var aggregator = new Aggregator(2, false, true, 200, ("localhost", _server!.Port));
         aggregator.ConfigureLocalCache("persons", 1000);
 
         // prime the local cache
@@ -94,7 +94,7 @@ public class AggregatorVersionWatchTest
         _store.CreateCollection(new CollectionMetadata("persons", "id"));
         _store.FeedCollection("persons", "v001", [new Item(new byte[10], 1)]);
 
-        var aggregator = new Aggregator(2, false, true, 200, ("localhost", _server!.Port));
+        using var aggregator = new Aggregator(2, false, true, 200, ("localhost", _server!.Port));
         // no ConfigureLocalCache call for "persons"
 
         var events = new List<NewVersionEventArgs>();

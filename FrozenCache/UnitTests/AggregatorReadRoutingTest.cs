@@ -72,7 +72,7 @@ public class AggregatorReadRoutingTest
         }
 
         var servers = _servers.Select(s => ("localhost", s.Port)).ToArray();
-        var aggregator = new Aggregator(2, false, true, 200, servers);
+        using var aggregator = new Aggregator(2, false, true, 200, servers);
 
         // both replicas should be confirmed at the baseline version once connected
         var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -114,7 +114,7 @@ public class AggregatorReadRoutingTest
         // fallback could route to but the right one anyway, so this safely proves the fallback path lets the
         // read through instead of failing it, without also depending on the pre-existing (unrelated) retry
         // behavior in InternalQueryRawDataByPrimaryKey for a collection a replica has genuinely never heard of.
-        var aggregator = new Aggregator(2, false, true, 60_000, ("localhost", _servers[0].Port));
+        using var aggregator = new Aggregator(2, false, true, 60_000, ("localhost", _servers[0].Port));
 
         _stores[0].CreateCollection(new CollectionMetadata("persons", "id"));
         _stores[0].FeedCollection("persons", "v001", new[] { new Item(Encoding.UTF8.GetBytes("server-0-data"), 1) });

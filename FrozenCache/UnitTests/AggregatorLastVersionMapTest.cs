@@ -51,7 +51,7 @@ public class AggregatorLastVersionMapTest
         _store.FeedCollection("persons", "v001", [new Item(new byte[10], 1)]);
 
         // a long watchdog interval: if the map only populated on the first tick, this assertion would fail
-        var aggregator = new Aggregator(2, false, true, 60_000, ("localhost", _server!.Port));
+        using var aggregator = new Aggregator(2, false, true, 60_000, ("localhost", _server!.Port));
 
         Assert.That(aggregator.GetLastVersion("persons"), Is.EqualTo("v001"),
             "The last version should be known immediately after construction, not after the first watchdog tick");
@@ -63,7 +63,7 @@ public class AggregatorLastVersionMapTest
     [Test]
     public void UnknownCollectionHasNoLastVersionAndNoEligibleServers()
     {
-        var aggregator = new Aggregator(2, false, true, 60_000, ("localhost", _server!.Port));
+        using var aggregator = new Aggregator(2, false, true, 60_000, ("localhost", _server!.Port));
 
         Assert.That(aggregator.GetLastVersion("nonexistent"), Is.Null);
         Assert.That(aggregator.GetPoolsWithLastVersion("nonexistent"), Is.Empty);
@@ -73,7 +73,7 @@ public class AggregatorLastVersionMapTest
     public async Task TheMapTracksACollectionCreatedAfterTheAggregatorConnected()
     {
         // no collections exist yet when the aggregator connects
-        var aggregator = new Aggregator(2, false, true, 200, ("localhost", _server!.Port));
+        using var aggregator = new Aggregator(2, false, true, 200, ("localhost", _server!.Port));
 
         Assert.That(aggregator.GetLastVersion("persons"), Is.Null);
 
@@ -96,7 +96,7 @@ public class AggregatorLastVersionMapTest
         _store.CreateCollection(new CollectionMetadata("persons", "id"));
         _store.FeedCollection("persons", "v001", new[] { new Item(new byte[10], 1) });
 
-        var aggregator = new Aggregator(2, false, true, 200, ("localhost", _server!.Port));
+        using var aggregator = new Aggregator(2, false, true, 200, ("localhost", _server!.Port));
 
         Assert.That(aggregator.GetLastVersion("persons"), Is.EqualTo("v001"));
 

@@ -66,7 +66,7 @@ public class ConnectorRecoveryTest
     public async Task FailedRequestsDoNotDrainThePool()
     {
         // two connectors: a request that lost its connector on each failure would leave none after two
-        var aggregator = new Aggregator(2, false, true, 10_000, ("localhost", _server!.Port));
+        using var aggregator = new Aggregator(2, false, true, 10_000, ("localhost", _server!.Port));
 
         for (var i = 0; i < 5; i++)
         {
@@ -81,6 +81,27 @@ public class ConnectorRecoveryTest
 
         var documents = await WithinSeconds(aggregator.QueryRawDataByPrimaryKey("persons", 1), 10, "a query");
         Assert.That(documents, Has.Count.EqualTo(1));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task CallsAfterDisposeFailInsteadOfRetrying(bool disposeAsync)
+    {
+        var aggregator = new Aggregator(2, false, true, 10_000, ("localhost", _server!.Port));
+        Assert.That(await aggregator.QueryRawDataByPrimaryKey("persons", 1), Has.Count.EqualTo(1));
+
+        if (disposeAsync)
+            await aggregator.DisposeAsync();
+        else
+            aggregator.Dispose();
+
+        // a disposed pool that still looked connected would be chosen again and again, without ever awaiting:
+        // on its own task, so that the test fails instead of hanging
+        var query = Task.Run(() => aggregator.QueryRawDataByPrimaryKey("persons", 1));
+        await WithinSeconds(Task.WhenAny(query), 5, "a query after dispose");
+        Assert.That(query.Exception!.InnerException, Is.InstanceOf<InvalidOperationException>());
+
+        Assert.DoesNotThrow(aggregator.Dispose, "disposing twice");
     }
 
     [Test]

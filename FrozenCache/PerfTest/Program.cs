@@ -263,7 +263,7 @@ namespace PerfTest
                     else if (threads != null)
                     {
                         // a Connector serves one call at a time: concurrent callers go through the Aggregator
-                        var aggregator = new Aggregator(Math.Max(Concurrency, threads.Value), useSsl, false, 10_000,
+                        using var aggregator = new Aggregator(Math.Max(Concurrency, threads.Value), useSsl, false, 10_000,
                             (host, port));
                         await ReadThroughAggregator(aggregator, collection, info, threads.Value, cacheCapacity);
                     }
@@ -336,7 +336,7 @@ namespace PerfTest
             {
                 // certificate validation is skipped, as for a single server; with --threads, at least one
                 // connection per concurrent caller, so that callers never wait for a free connection
-                var aggregator = new Aggregator(Math.Max(Concurrency, threads ?? 1), useSsl, false, 10_000, cluster);
+                using var aggregator = new Aggregator(Math.Max(Concurrency, threads ?? 1), useSsl, false, 10_000, cluster);
 
                 if (action == "feed")
                     return await FeedCluster(aggregator, cluster, collection, size) ? 0 : 1;
@@ -660,7 +660,7 @@ namespace PerfTest
             var groups = Math.Min(SecondaryKeyGroups, info.Count);
             Console.WriteLine($"Each '{SecondaryIndex}' value matches about {info.Count / groups:N0} items");
 
-            var aggregator = new Aggregator(Concurrency, useSsl, false, 10_000, servers);
+            using var aggregator = new Aggregator(Concurrency, useSsl, false, 10_000, servers);
 
             await RunSecondaryKeyQueries(aggregator, collection, groups, Math.Max(1, queries / 10), 1); // warm-up
 

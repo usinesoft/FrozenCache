@@ -151,7 +151,7 @@ namespace UnitTests;
     [Test]
     public async Task FeedTypedCollection()
     {
-        var aggregator = new Aggregator(3, ("localhost", _server!.Port));
+        using var aggregator = new Aggregator(3, ("localhost", _server!.Port));
 
         await aggregator.DeclareCollection("invoices", "id");
         

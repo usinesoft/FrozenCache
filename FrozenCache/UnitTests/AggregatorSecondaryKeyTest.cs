@@ -83,7 +83,7 @@ public class AggregatorSecondaryKeyTest
     {
         var servers = _servers.Take(serverCount).Select(s => ("localhost", s.Port)).ToArray();
 
-        var feeder = CreateTypedAggregator(2, servers);
+        using var feeder = CreateTypedAggregator(2, servers);
 
         await feeder.DeclareCollection("products", "id", "category");
 
@@ -118,7 +118,7 @@ public class AggregatorSecondaryKeyTest
     [Test]
     public async Task QueryBySecondaryKeyReturnsEveryMatchingDocumentTyped()
     {
-        var aggregator = await CreateFedAggregator(1);
+        using var aggregator = await CreateFedAggregator(1);
 
         AssertAllMatching(await aggregator.QueryBySecondaryKey<Product>("products", "category", Category));
 
@@ -129,7 +129,7 @@ public class AggregatorSecondaryKeyTest
     [Test]
     public async Task StreamBySecondaryKeyReturnsEveryMatchingDocumentTyped()
     {
-        var aggregator = await CreateFedAggregator(1);
+        using var aggregator = await CreateFedAggregator(1);
 
         var products = new List<Product>();
         await foreach (var product in aggregator.StreamBySecondaryKey<Product>("products", "category", Category))
@@ -141,7 +141,7 @@ public class AggregatorSecondaryKeyTest
     [Test]
     public async Task RawStreamPairsEachDocumentWithItsPrimaryKey()
     {
-        var aggregator = await CreateFedAggregator(1);
+        using var aggregator = await CreateFedAggregator(1);
 
         await foreach (var (primaryKey, data) in aggregator.StreamRawDataBySecondaryKey("products", "category", 7))
             Assert.That(MessagePackSerializer.Deserialize<Product>(data).Id, Is.EqualTo(primaryKey));
@@ -150,7 +150,7 @@ public class AggregatorSecondaryKeyTest
     [Test]
     public async Task StreamAllDataReturnsEveryDocumentOnceFromOneReplica()
     {
-        var aggregator = await CreateFedAggregator(2);
+        using var aggregator = await CreateFedAggregator(2);
 
         var ids = new List<long>();
         await foreach (var (primaryKey, data) in aggregator.StreamAllData("products"))
@@ -176,7 +176,7 @@ public class AggregatorSecondaryKeyTest
     [Test]
     public async Task UnmatchedValueReturnsNothing()
     {
-        var aggregator = await CreateFedAggregator(1);
+        using var aggregator = await CreateFedAggregator(1);
 
         Assert.That(await aggregator.QueryBySecondaryKey<Product>("products", "category", 999), Is.Empty);
     }
@@ -187,7 +187,7 @@ public class AggregatorSecondaryKeyTest
         // twice the pool capacity: if abandoned connections were neither returned nor replaced, the pool would be
         // exhausted and the queries below would hang; if they were returned, their unread batches would corrupt
         // the next responses
-        var aggregator = await CreateFedAggregator(1, poolCapacity: 2);
+        using var aggregator = await CreateFedAggregator(1, poolCapacity: 2);
 
         for (var i = 0; i < 4; i++)
         {
@@ -216,7 +216,7 @@ public class AggregatorSecondaryKeyTest
     [Test]
     public async Task ServerErrorsAreReportedWithoutMarkingTheReplicaDown()
     {
-        var aggregator = await CreateFedAggregator(1);
+        using var aggregator = await CreateFedAggregator(1);
 
         var unknownIndex = Assert.ThrowsAsync<CacheException>(() =>
             aggregator.QueryBySecondaryKey<Product>("products", "nonexistent", Category));
@@ -233,7 +233,7 @@ public class AggregatorSecondaryKeyTest
     [Test]
     public async Task UnregisteredTypeIsRejectedImmediately()
     {
-        var aggregator = await CreateFedAggregator(1);
+        using var aggregator = await CreateFedAggregator(1);
 
         Assert.ThrowsAsync<CacheException>(() => aggregator.QueryBySecondaryKey<string>("products", "category", 1));
 
@@ -277,7 +277,7 @@ public class AggregatorSecondaryKeyTest
     [Test]
     public async Task QueriesFailOverWhenAReplicaStops()
     {
-        var aggregator = await CreateFedAggregator(2);
+        using var aggregator = await CreateFedAggregator(2);
 
         var stoppedAddress = $"localhost:{_servers[1].Port}";
         await _servers[1].StopAsync(CancellationToken.None);

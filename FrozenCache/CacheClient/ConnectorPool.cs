@@ -406,6 +406,10 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
         _cancellationTokenSource.Dispose();
 
+        // after the watchdog, which may have reconnected meanwhile: a disposed pool is never seen as connected,
+        // so that an Aggregator doesn't keep choosing it
+        IsConnected = false;
+
         ClosePool(reopen: false);
     }
 
@@ -424,6 +428,10 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
         _cancellationTokenSource.Dispose();
 
+        // after the watchdog, which may have reconnected meanwhile: a disposed pool is never seen as connected,
+        // so that an Aggregator doesn't keep choosing it
+        IsConnected = false;
+
         ClosePool(reopen: false);
     }
 
@@ -435,6 +443,7 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
         // before closing the channel: see Get
         IsConnected = false;
 
-        ClosePool(reopen: true);
+        // a disposed pool stays closed (a connector given back after disposal can still mark it down)
+        ClosePool(reopen: !_disposed);
     }
 }

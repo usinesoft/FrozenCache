@@ -63,7 +63,7 @@ public class AggregatorPrimaryKeyQueryTest
     [Test]
     public async Task OnlySingleKeyQueriesUseTheLocalCache()
     {
-        var aggregator = NewAggregator();
+        using var aggregator = NewAggregator();
         aggregator.ConfigureLocalCache("persons", 1000);
 
         var several = await aggregator.QueryRawDataByPrimaryKey("persons", 1, 3, 99);
@@ -84,7 +84,7 @@ public class AggregatorPrimaryKeyQueryTest
     [TestCase(true)]
     public async Task EveryDocumentOfADuplicatePrimaryKeyIsReturned(bool useLocalCache)
     {
-        var aggregator = NewAggregator();
+        using var aggregator = NewAggregator();
         if (useLocalCache)
             aggregator.ConfigureLocalCache("persons", 1000);
 
@@ -102,7 +102,7 @@ public class AggregatorPrimaryKeyQueryTest
     [Test]
     public async Task MissingKeyThroughTheLocalCacheReturnsNothing()
     {
-        var aggregator = NewAggregator();
+        using var aggregator = NewAggregator();
         aggregator.ConfigureLocalCache("persons", 1000);
 
         Assert.That(await aggregator.QueryRawDataByPrimaryKey("persons", 99), Is.Empty);
@@ -114,7 +114,7 @@ public class AggregatorPrimaryKeyQueryTest
     [Test]
     public async Task ErrorReportedByTheServerIsNotRetriedAndKeepsTheReplicaConnected()
     {
-        var aggregator = NewAggregator();
+        using var aggregator = NewAggregator();
 
         Assert.ThrowsAsync<CacheException>(() => aggregator.QueryRawDataByPrimaryKey("unknown", 1));
 
@@ -128,7 +128,7 @@ public class AggregatorPrimaryKeyQueryTest
     [TestCase(true)]
     public async Task QueryFailsWhenNoReplicaIsConnected(bool useLocalCache)
     {
-        var aggregator = NewAggregator();
+        using var aggregator = NewAggregator();
         if (useLocalCache)
             aggregator.ConfigureLocalCache("persons", 1000);
 
