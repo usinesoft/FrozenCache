@@ -37,7 +37,7 @@
 
   <!--
     Angular dashboard (../Dashboard), built with the server and shipped next to the executable in a "dashboard"
-    folder, served at /dashboard (see Program.cs). Not wwwroot: the Web SDK treats wwwroot as static web assets,
+    folder, served at the root (see Program.cs). Not wwwroot: the Web SDK treats wwwroot as static web assets,
     copied only on publish, while this server always serves from its own directory (the working directory is
     forced to it at startup, for Windows service hosting).
     Requires Node.js and npm; pass -p:SkipDashboard=true to build the server alone.

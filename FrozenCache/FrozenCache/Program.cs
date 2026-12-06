@@ -98,20 +98,24 @@ internal static class Program
         
         store.Open(logger);
 
-        // Angular dashboard at /dashboard, built into the "dashboard" folder next to the executable (see
-        // FrozenCache.csproj). Absent when the server was built with -p:SkipDashboard=true.
+        // Angular dashboard at the root, built into the "dashboard" folder next to the executable (see
+        // FrozenCache.csproj). Absent when the server was built with -p:SkipDashboard=true. Its files (index.html,
+        // hashed bundles, logo.svg) don't collide with the API paths below.
         var dashboardPath = Path.Combine(AppContext.BaseDirectory, "dashboard");
         if (Directory.Exists(dashboardPath))
         {
             var dashboardFiles = new PhysicalFileProvider(dashboardPath);
 
-            // "/dashboard" redirects to "/dashboard/", which serves index.html
-            app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = dashboardFiles, RequestPath = "/dashboard" });
-            app.UseStaticFiles(new StaticFileOptions { FileProvider = dashboardFiles, RequestPath = "/dashboard" });
+            // "/" serves index.html
+            app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = dashboardFiles });
+            app.UseStaticFiles(new StaticFileOptions { FileProvider = dashboardFiles });
+
+            // where the dashboard used to be
+            app.MapGet("/dashboard/{**path}", () => Results.Redirect("/", permanent: true));
         }
         else
         {
-            app.Logger.LogWarning("Dashboard not found in {Path}: /dashboard is not available", dashboardPath);
+            app.Logger.LogWarning("Dashboard not found in {Path}: it is not served", dashboardPath);
         }
 
         // Collection information

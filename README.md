@@ -227,7 +227,7 @@ variables (`Section__Key`, e.g. `ServerSettings__Port=6000`).
 | `ServerSettings:SslCertificatePassword` | — | Password for the PFX file. |
 | `PathSettings:DataPath` | `C:\FrozenCache\data` | Root directory for collections. `data` (relative to the executable) if unset. |
 | `PathSettings:LogPath` | `C:\FrozenCache\logs` | Directory for daily rolling log files (7 kept). `logs` if unset. |
-| `Kestrel:Endpoints` | — | HTTP endpoint for `/health`, `/collections` and monitoring. **Must use a different port than `ServerSettings:Port`.** |
+| `Kestrel:Endpoints` | `http://*:5000` | HTTP endpoint for the dashboard, `/health`, `/collections` and monitoring. `*` listens on every network interface, so other machines can reach it (the firewall must allow the port); `http://localhost:5000` limits it to this machine. **Must use a different port than `ServerSettings:Port`.** |
 
 Relative paths are resolved against the executable's directory: the server sets its working
 directory to its own location at startup, because Windows services otherwise start in
@@ -547,7 +547,7 @@ The server also exposes a small HTTP API on the Kestrel endpoint (not on the TCP
 
 | Endpoint | Description |
 |---|---|
-| `GET /dashboard` | The [dashboard](#dashboard). |
+| `GET /` | The [dashboard](#dashboard) (`/dashboard` redirects there). |
 | `GET /health` | Returns `Healthy` when the server is up. |
 | `GET /collections` | JSON array describing each collection: name, keys, item count, size in bytes, last version, segment file limits. |
 | `GET /collections/{name}/monitoring` | Per-minute statistics of lookups by primary key over the last 24 hours. `404` if the collection doesn't exist. |
@@ -556,7 +556,7 @@ All data operations (create, feed, query, drop) go over the TCP protocol.
 
 ### Dashboard
 
-`http://<server>:<http-port>/dashboard` shows one card per collection: its name, object count,
+`http://<server>:<http-port>/` shows one card per collection: its name, object count,
 active version, size, average object size, primary key, secondary indexes and segment file
 limits, plus two column charts over the selected period: lookups, and average lookup duration.
 Each column covers 1 minute over 1 hour, 5 minutes over 6 hours, and 15 minutes over 24 hours;
@@ -571,7 +571,7 @@ and publish output alike. To work on it with live reload, run the server, then:
 
 ```bash
 cd FrozenCache/Dashboard
-npm start    # http://localhost:4200/dashboard/, proxying API calls to the server on localhost:5213
+npm start    # http://localhost:4200/, proxying API calls to the server on localhost:5213
 ```
 
 ### Monitoring

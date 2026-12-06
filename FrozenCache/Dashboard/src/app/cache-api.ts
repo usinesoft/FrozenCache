@@ -29,7 +29,7 @@ export interface CollectionMonitoring {
   minutes: MinuteStatistics[];
 }
 
-/** HTTP API of the FrozenCache server. Absolute paths: the dashboard is served by the same server, at /dashboard/. */
+/** HTTP API of the FrozenCache server. Absolute paths: the dashboard is served by the same server, at its root. */
 @Injectable({ providedIn: 'root' })
 export class CacheApi {
   private readonly http = inject(HttpClient);

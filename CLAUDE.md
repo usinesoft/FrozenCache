@@ -75,7 +75,7 @@ PerfTest            <- another standalone perf/load console app driving a runnin
                        host1:port1+host2:port2). Depends on CacheClient, Messages only.
 UnitTests           <- NUnit tests; depends on CacheClient, FrozenCache.Server, Messages, PersistentStore -
                        deliberately not on the FrozenCache exe itself.
-Dashboard           <- Angular 21 app (not a .NET project), served by the FrozenCache exe at /dashboard. Talks to the
+Dashboard           <- Angular 21 app (not a .NET project), served by the FrozenCache exe at the root (/). Talks to the
                        server only through its HTTP API (GET /collections, /collections/{name}/monitoring).
 ```
 
@@ -95,7 +95,7 @@ The `FrozenCache` exe's build runs `npm ci` (if `node_modules` is missing) and `
 `dashboard` folder next to the executable (target `IncludeDashboard`, as `None` items before `AssignTargetPaths`, so
 build and publish output both get it). Deliberately not `wwwroot`: the Web SDK treats that as static web assets,
 copied only on publish, while the server always serves from its own directory. `-p:SkipDashboard=true` builds without
-Node. The Angular app uses base href `/dashboard/` and absolute API paths; `npm start` proxies them to
+Node. The Angular app uses base href `/` (old `/dashboard` links redirect there) and absolute API paths; `npm start` proxies them to
 `localhost:5213` (`proxy.conf.json`). Charts are hand-written SVG columns (`column-chart`), no chart library;
 `collection-card` groups the server's per-minute statistics into 1/5/15-minute buckets for the 1/6/24-hour ranges
 (durations weighted by calls). Their two series colors are tokens in `src/styles.css`, validated for colorblind
