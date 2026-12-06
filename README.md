@@ -620,6 +620,22 @@ GitHub releases contain three packages:
 Each package contains a `FrozenCache/` (server) and a `PerfTest/` directory. The portable build
 is started with `dotnet FrozenCache.dll`.
 
+### Building a package locally
+
+`build-package.ps1` (repository root) publishes the server and PerfTest as Native AOT, Release,
+exactly as CI does, and zips both with the same layout as the release packages:
+
+```powershell
+.\build-package.ps1 -Version 1.2.0     # artifacts/FrozenCache-1.2.0-win-x64.zip
+```
+
+Native AOT compiles for the operating system running the build, so run it on Windows for `win-x64`,
+and with PowerShell 7 on Linux (`pwsh ./build-package.ps1`) for `linux-x64`. It needs the .NET 10
+SDK, the native toolchain (Windows: Visual Studio's "Desktop development with C++" workload; Linux:
+`clang` and `zlib1g-dev`) and Node.js for the dashboard (`-SkipDashboard` builds without it). Without
+`-Version`, the package is named after the current commit. Debug symbols are left out of the zip and
+kept in `artifacts/publish/<runtime>/`.
+
 ### Windows service
 
 The server integrates with the Windows Service Control Manager:

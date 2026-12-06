@@ -43,6 +43,10 @@ exe and the tools are absent. CI collects coverage on the Debug leg and uploads 
 Test targets `net10.0`; other projects multi-target `net8.0;net10.0`. `PersistentStore` and `ProfilingTool` use
 `AllowUnsafeBlocks` (memory-mapped file pointer access).
 
+`build-package.ps1` (repo root; Windows PowerShell 5.1 or `pwsh`) publishes the server and PerfTest as Native AOT
+Release for the current OS, as CI's `publish-aot` job does, and zips both into `artifacts/` (git-ignored) with the
+release packages' layout (`FrozenCache/`, `PerfTest/`).
+
 There is no separate lint step; `dotnet build` surfaces analyzer warnings (Roslyn + SonarAnalyzer-style `S`-prefixed
 rule suppressions appear inline, e.g. `#pragma warning disable S6667`).
 

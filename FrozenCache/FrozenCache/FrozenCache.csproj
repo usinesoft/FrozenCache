@@ -21,6 +21,14 @@
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
   </ItemGroup>
 
+  <!-- The server's runtime folders (PathSettings, relative to the working directory): present in the project folder
+       after running the server from it, and never part of the build. Without this, the Web SDK would copy their
+       .json files (a collection's metadata.json) into the build and publish output. -->
+  <ItemGroup>
+    <Content Remove="data\**;logs\**" />
+    <None Remove="data\**;logs\**" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\FrozenCache.Server\FrozenCache.Server.csproj" />
     <ProjectReference Include="..\Messages\Messages.csproj" />
