@@ -125,15 +125,15 @@ public static class StreamingHelper
                     // first the empty messages that do not have body so they do not need deserialization
                     MessageType.Ping => new PingMessage(),
                     MessageType.GetCollectionsDescriptionRequest => new GetCollectionsDescriptionRequest(),
-                    MessageType.CollectionsDescription => MessagePackSerializer.Deserialize<CollectionsDescription>(buffer.AsMemory(0, size)),
-                    MessageType.BeginFeedRequest => MessagePackSerializer.Deserialize<BeginFeedRequest>(buffer.AsMemory(0, size)),
+                    MessageType.CollectionsDescription => MessagePackSerializer.Deserialize<CollectionsDescription>(buffer.AsSpan(0, size)),
+                    MessageType.BeginFeedRequest => MessagePackSerializer.Deserialize<BeginFeedRequest>(buffer.AsSpan(0, size)),
                     MessageType.CreateCollectionRequest => MessagePackSerializer.Deserialize<CreateCollectionRequest>(buffer),
                     MessageType.DropCollectionRequest => MessagePackSerializer.Deserialize<DropCollectionRequest>(buffer),
                     MessageType.StatusResponse => MessagePackSerializer.Deserialize<StatusResponse>(buffer),
                     MessageType.QueryByPrimaryKeyRequest => MessagePackSerializer.Deserialize<QueryByPrimaryKey>(buffer),
                     MessageType.QueryResponse => MessagePackSerializer.Deserialize<ResultWithData>(buffer),
-                    MessageType.StreamAllDataRequest => MessagePackSerializer.Deserialize<StreamAllDataRequest>(buffer.AsMemory(0, size)),
-                    MessageType.StreamBySecondaryIndexRequest => MessagePackSerializer.Deserialize<StreamBySecondaryIndexRequest>(buffer.AsMemory(0, size)),
+                    MessageType.StreamAllDataRequest => MessagePackSerializer.Deserialize<StreamAllDataRequest>(buffer.AsSpan(0, size)),
+                    MessageType.StreamBySecondaryIndexRequest => MessagePackSerializer.Deserialize<StreamBySecondaryIndexRequest>(buffer.AsSpan(0, size)),
                     _ => throw new InvalidOperationException($"Unknown message type: {messageType}")
                 };
             }
