@@ -161,8 +161,9 @@ tests and tools can depend on the server engine without dragging in the web host
   `ConnectorPool` pools multiple `Connector`s to one server and runs a background watchdog that pings and
   reconnects on failure, flipping `IsConnected`. `Aggregator` fans a logical operation out across multiple
   `ConnectorPool`s (replicas) — reads round-robin across connected pools, feeds go to *all* pools in parallel,
-  and `DropCollection` requires all replicas to be up. `Aggregator` is `IDisposable`/`IAsyncDisposable`:
-  disposing it stops every pool's watchdog and closes its connections (a disposed `ConnectorPool` reports `IsConnected == false`, so calls fail with
+  `DeclareCollection` needs only one reachable replica (unreachable ones are skipped), and `DropCollection` requires
+  all replicas to be up. `Aggregator` is `IDisposable`/`IAsyncDisposable`: disposing it stops every pool's watchdog
+  and closes its connections (a disposed `ConnectorPool` reports `IsConnected == false`, so calls fail with
   `InvalidOperationException` instead of retrying it). Tests must dispose every `Aggregator`/`ConnectorPool` they
   create: undisposed watchdogs reconnecting to stopped test servers block thread-pool threads.
 - `Aggregator.RegisterTypedCollection<T>` + `FeedCollection<T>`/`QueryByPrimaryKey<T>` layer typed

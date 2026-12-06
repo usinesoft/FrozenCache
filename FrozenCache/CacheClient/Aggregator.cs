@@ -1,6 +1,7 @@
 ﻿using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 using CacheClient.LocalCache;
 using Messages;
@@ -243,13 +244,39 @@ public class Aggregator : IDisposable, IAsyncDisposable
     /// <summary>
     /// Declares a new collection and its keys. If the collection does not exist on the server it is created
     /// </summary>
+    /// <summary>
+    /// Creates the collection on every connected replica; where it already exists with the same keys, nothing
+    /// changes. One replica is enough: a replica that turns out to be unreachable is skipped (it gets the
+    /// collection from the next declaration once it is back), but an error reported by a server, such as different
+    /// keys, is thrown. Throws <see cref="CacheException"/> when no replica is connected, and the connection failure
+    /// when none could be reached.
+    /// </summary>
     public async Task DeclareCollection(string collectionName, string primaryKey, params string[] otherIndexes)
     {
-        
-        await Parallel.ForEachAsync(_pools.Where(x=>x.IsConnected),  async (p, _) =>
+        var connected = _pools.Where(x => x.IsConnected).ToArray();
+        if (connected.Length == 0)
+            throw new CacheException("No servers available. Please check the connection status of the servers.");
+
+        var declared = 0;
+        Exception? connectionFailure = null;
+
+        await Task.WhenAll(connected.Select(async pool =>
         {
-            await WithConnector(p, connector => connector.CreateCollection(collectionName, primaryKey, otherIndexes));
-        });
+            try
+            {
+                await WithConnector(pool,
+                    connector => connector.CreateCollection(collectionName, primaryKey, otherIndexes));
+                Interlocked.Increment(ref declared);
+            }
+            // down although not yet detected by its watchdog (RunOn marked it), or lost meanwhile (Get)
+            catch (Exception e) when (IsConnectionFailure(e) || e is InvalidOperationException)
+            {
+                Interlocked.CompareExchange(ref connectionFailure, e, null);
+            }
+        }));
+
+        if (declared == 0 && connectionFailure != null)
+            ExceptionDispatchInfo.Throw(connectionFailure);
     }
 
     /// <summary>

@@ -277,7 +277,8 @@ using MessagePack;
 var aggregator = new Aggregator(4, ("cache-01", 5123), ("cache-02", 5123));
 
 // Creates the collection on every connected replica. No-op if it already exists with the
-// same keys; fails if it exists with different keys.
+// same keys; fails if it exists with different keys. One reachable replica is enough: one
+// that is down is skipped, and gets the collection from the next declaration once it's back.
 // First key = primary key; the others are secondary indexes, in this order.
 await aggregator.DeclareCollection("products", "id", "categoryId", "validFrom");
 

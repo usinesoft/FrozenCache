@@ -330,6 +330,61 @@ async fn requests_fail_over_when_a_replica_connection_fails() {
 }
 
 #[tokio::test]
+async fn one_reachable_replica_is_enough_to_declare() {
+    let _serial = serial().await;
+    let Some(servers) = servers() else { return };
+    let (host, port) = servers[0].clone();
+    let name = unique("declare");
+
+    let mut connector = Connector::connect(&host, port).await.unwrap();
+    let description =
+        Message::CollectionsDescription(connector.get_collections_description().await.unwrap());
+    let failing = start_failing_replica(description).await;
+
+    let aggregator = Aggregator::connect(
+        &[("127.0.0.1".to_string(), failing), (host.clone(), port)],
+        options(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        aggregator.replicas().iter().all(|r| r.connected),
+        "both look healthy at first"
+    );
+
+    // the failing replica drops the connection: skipped, and marked down
+    declared(&aggregator, &name).await;
+    let replicas = aggregator.replicas();
+    assert!(
+        !replicas[0].connected && replicas[1].connected,
+        "{replicas:?}"
+    );
+
+    // it reached the real server, which now refuses other keys: an error reported by a server is returned
+    let other_keys = aggregator.declare_collection(&name, "category", &[]).await;
+    assert!(
+        matches!(&other_keys, Err(e) if !e.is_connection_failure()),
+        "{other_keys:?}"
+    );
+
+    // no replica reached: the connection failure, then no replica connected at all
+    let alone = Aggregator::connect(&[("127.0.0.1".to_string(), failing)], options())
+        .await
+        .unwrap();
+    let unreachable = alone.declare_collection(&name, "id", &["category"]).await;
+    assert!(
+        matches!(&unreachable, Err(e) if e.is_connection_failure()),
+        "{unreachable:?}"
+    );
+    assert!(matches!(
+        alone.declare_collection(&name, "id", &["category"]).await,
+        Err(Error::NoServerAvailable)
+    ));
+
+    connector.drop_collection(&name, false).await.unwrap();
+}
+
+#[tokio::test]
 async fn abandoned_streams_dont_exhaust_the_pool() {
     let _serial = serial().await;
     let Some(servers) = servers() else { return };

@@ -286,15 +286,23 @@ impl Aggregator {
     }
 
     /// Creates the collection on every connected replica. Succeeds without change where it already exists with
-    /// the same keys.
+    /// the same keys. One replica is enough: a replica that turns out to be unreachable is skipped (it gets the
+    /// collection from the next declaration once it is back), but an error reported by a server, such as
+    /// different keys, is returned. [`Error::NoServerAvailable`] when no replica is connected, and the connection
+    /// failure when none could be reached.
     pub async fn declare_collection(
         &self,
         collection: &str,
         primary_key: &str,
         other_indexes: &[&str],
     ) -> Result<()> {
+        let pools = self.connected_pools();
+        if pools.is_empty() {
+            return Err(Error::NoServerAvailable);
+        }
+
         let mut requests = JoinSet::new();
-        for pool in self.connected_pools() {
+        for pool in pools {
             let (collection, primary_key) = (collection.to_owned(), primary_key.to_owned());
             let other_indexes: Vec<String> =
                 other_indexes.iter().map(|s| (*s).to_owned()).collect();
@@ -307,7 +315,28 @@ impl Aggregator {
                     .map_err(|e| failed_request(&pool, e))
             });
         }
-        first_error(requests).await
+
+        let (mut declared, mut connection_failure, mut server_error) = (0, None, None);
+        while let Some(result) = requests.join_next().await {
+            match result
+                .unwrap_or_else(|e| Err(Error::Protocol(format!("request task failed: {e}"))))
+            {
+                Ok(()) => declared += 1,
+                // down although not yet detected by its watchdog (now marked), or lost meanwhile
+                Err(e) if e.is_connection_failure() => {
+                    connection_failure.get_or_insert(e);
+                }
+                Err(e) => {
+                    server_error.get_or_insert(e);
+                }
+            }
+        }
+
+        match (server_error, connection_failure) {
+            (Some(e), _) => Err(e),
+            (None, Some(e)) if declared == 0 => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Removes the collection, all its versions and metadata, from every replica. Every replica must be connected:
