@@ -356,12 +356,19 @@ jobs:
         cp artifacts/nuget/*.nupkg artifacts/crate/*.crate packages/
         ls -l packages
 
-    # a version with a suffix (1.3.0-beta.1) is a pre-release
-    - name: Create the release
+    # A release made on GitHub's Releases page (which also creates the tag) or by an earlier attempt of this job
+    # gets the packages, replacing those of the same name; otherwise the release is created. A version with a
+    # suffix (1.3.0-beta.1) is a pre-release.
+    - name: Create the release, or add the packages to it
       run: |
-        gh release create "$GITHUB_REF_NAME" packages/* --verify-tag \
-          --title "FrozenCache $VERSION" --generate-notes \
-          $([[ "$VERSION" == *-* ]] && echo --prerelease)
+        if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+          echo "Release $GITHUB_REF_NAME exists: uploading the packages to it"
+          gh release upload "$GITHUB_REF_NAME" packages/* --clobber
+        else
+          gh release create "$GITHUB_REF_NAME" packages/* --verify-tag \
+            --title "FrozenCache $VERSION" --generate-notes \
+            $([[ "$VERSION" == *-* ]] && echo --prerelease)
+        fi
 
   nuget-publish:
     needs: [version, github-release]
