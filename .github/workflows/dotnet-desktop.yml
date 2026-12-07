@@ -1,12 +1,57 @@
 name: .NET Build, Test, and AOT Publish
 
+# Every run builds the server packages, the .NET client package (FrozenCache.Client) and the Rust crate
+# (frozencache-client) as artifacts. Pushing a tag v<version> (v1.3.0, or v1.3.0-beta.1 for a pre-release) builds
+# them with that version and releases them: a GitHub release with the packages, the client on nuget.org and the
+# crate on crates.io (repository secrets NUGET_API_KEY and CARGO_REGISTRY_TOKEN).
 on:
   push:
     branches: [ "main" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
 jobs:
+
+  # The version of everything this run builds: the tag's for a v<version> tag on a commit of main, which is then
+  # released; 0.0.0-ci.<run number> otherwise.
+  version:
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Version
+      id: version
+      run: |
+        if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          VERSION=${GITHUB_REF_NAME#v}
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME is not v<semantic version> (e.g. v1.3.0 or v1.3.0-beta.1)"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME is not on a commit of main"
+            exit 1
+          fi
+          RELEASE=true
+        else
+          VERSION=0.0.0-ci.$GITHUB_RUN_NUMBER
+          RELEASE=false
+        fi
+        echo "Version $VERSION, release: $RELEASE"
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
 
   test:
 
@@ -128,7 +173,7 @@ jobs:
       run: cat "$RUNNER_TEMP"/server-*.log
 
   publish-aot:
-    needs: test
+    needs: [version, test]
 
     strategy:
       matrix:
@@ -165,10 +210,10 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
 
     - name: Publish FrozenCache (${{ matrix.rid }})
-      run: dotnet publish FrozenCache/FrozenCache/FrozenCache.csproj -c Release -r ${{ matrix.rid }} -f net10.0 --self-contained -o publish/${{ matrix.rid }}/FrozenCache
+      run: dotnet publish FrozenCache/FrozenCache/FrozenCache.csproj -c Release -r ${{ matrix.rid }} -f net10.0 --self-contained -p:Version=${{ needs.version.outputs.version }} -o publish/${{ matrix.rid }}/FrozenCache
 
     - name: Publish PerfTest (${{ matrix.rid }})
-      run: dotnet publish FrozenCache/PerfTest/PerfTest.csproj -c Release -r ${{ matrix.rid }} -f net10.0 --self-contained -o publish/${{ matrix.rid }}/PerfTest
+      run: dotnet publish FrozenCache/PerfTest/PerfTest.csproj -c Release -r ${{ matrix.rid }} -f net10.0 --self-contained -p:Version=${{ needs.version.outputs.version }} -o publish/${{ matrix.rid }}/PerfTest
 
     - name: Upload ${{ matrix.rid }} binaries
       uses: actions/upload-artifact@v4
@@ -177,7 +222,7 @@ jobs:
         path: publish/${{ matrix.rid }}
 
   publish-portable:
-    needs: test
+    needs: [version, test]
 
     runs-on: ubuntu-latest
 
@@ -203,13 +248,184 @@ jobs:
     # Framework-dependent, RID-less (AnyCPU) build: requires the .NET 10 runtime (ASP.NET Core runtime for the
     # server) on the target machine and runs on any OS/architecture via `dotnet FrozenCache.dll`.
     - name: Publish FrozenCache (portable)
-      run: dotnet publish FrozenCache/FrozenCache/FrozenCache.csproj -c Release -f net10.0 -p:PublishAot=false -p:UseAppHost=false -o publish/portable/FrozenCache
+      run: dotnet publish FrozenCache/FrozenCache/FrozenCache.csproj -c Release -f net10.0 -p:Version=${{ needs.version.outputs.version }} -p:PublishAot=false -p:UseAppHost=false -o publish/portable/FrozenCache
 
     - name: Publish PerfTest (portable)
-      run: dotnet publish FrozenCache/PerfTest/PerfTest.csproj -c Release -f net10.0 -p:PublishAot=false -p:UseAppHost=false -o publish/portable/PerfTest
+      run: dotnet publish FrozenCache/PerfTest/PerfTest.csproj -c Release -f net10.0 -p:Version=${{ needs.version.outputs.version }} -p:PublishAot=false -p:UseAppHost=false -o publish/portable/PerfTest
 
     - name: Upload portable binaries
       uses: actions/upload-artifact@v4
       with:
         name: portable-binaries
         path: publish/portable
+
+  # FrozenCache.Client: CacheClient with the Messages assembly inside, for net8.0 and net10.0, and its symbols package
+  nuget-package:
+    needs: [version, test]
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Install .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Pack
+      run: dotnet pack FrozenCache/CacheClient/CacheClient.csproj -c Release -p:Version=${{ needs.version.outputs.version }} -o nupkg
+
+    - name: Upload the package
+      uses: actions/upload-artifact@v4
+      with:
+        name: nuget
+        path: nupkg
+
+  # frozencache-client, with this run's version as the workspace version
+  crate-package:
+    needs: [version, rust]
+
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: rust
+
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust
+
+    # the first "version =" line of the workspace manifest is [workspace.package]'s
+    - name: Set the version
+      run: |
+        sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+        grep -m1 '^version = ' Cargo.toml
+
+    - name: Package
+      run: cargo package -p frozencache-client --allow-dirty
+
+    - name: Upload the crate
+      uses: actions/upload-artifact@v4
+      with:
+        name: crate
+        path: rust/target/package/*.crate
+
+  # Releasing a v<version> tag: the GitHub release first, then the clients. A version can't be published twice on
+  # nuget.org or crates.io: to retry after a failure, re-run the failed jobs only.
+  github-release:
+    needs: [version, publish-aot, publish-portable, nuget-package, crate-package]
+    if: needs.version.outputs.release == 'true'
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write   # create the release
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+
+    steps:
+    - name: Download the artifacts
+      uses: actions/download-artifact@v4
+      with:
+        path: artifacts
+
+    - name: Package
+      run: |
+        # upload-artifact does not preserve Unix permissions; restore the executable bit on the Linux binaries
+        chmod +x artifacts/linux-x64-binaries/FrozenCache/FrozenCache artifacts/linux-x64-binaries/PerfTest/PerfTest
+        mkdir packages
+        for name in win-x64 linux-x64 portable; do
+          (cd "artifacts/$name-binaries" && zip -r -q "$GITHUB_WORKSPACE/packages/FrozenCache-$VERSION-$name.zip" .)
+        done
+        cp artifacts/nuget/*.nupkg artifacts/crate/*.crate packages/
+        ls -l packages
+
+    # a version with a suffix (1.3.0-beta.1) is a pre-release
+    - name: Create the release
+      run: |
+        gh release create "$GITHUB_REF_NAME" packages/* --verify-tag \
+          --title "FrozenCache $VERSION" --generate-notes \
+          $([[ "$VERSION" == *-* ]] && echo --prerelease)
+
+  nuget-publish:
+    needs: [version, github-release]
+    if: needs.version.outputs.release == 'true'
+
+    runs-on: ubuntu-latest
+
+    env:
+      NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+
+    steps:
+    - name: Check the API key
+      run: |
+        if [ -z "$NUGET_API_KEY" ]; then
+          echo "::error::The repository secret NUGET_API_KEY is not set"
+          exit 1
+        fi
+
+    - name: Install .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Download the package
+      uses: actions/download-artifact@v4
+      with:
+        name: nuget
+        path: nupkg
+
+    # the package built and tested by this run; the .snupkg next to it goes to nuget.org's symbol server
+    - name: Push to nuget.org
+      run: dotnet nuget push "nupkg/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+
+  crate-publish:
+    needs: [version, github-release]
+    if: needs.version.outputs.release == 'true'
+
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: rust
+
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+    steps:
+    - name: Check the token
+      run: |
+        if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+          echo "::error::The repository secret CARGO_REGISTRY_TOKEN is not set"
+          exit 1
+        fi
+
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    # cargo publish packages the sources again, the same way as the crate-package job
+    - name: Set the version
+      run: sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+
+    - name: Publish to crates.io
+      run: cargo publish -p frozencache-client --allow-dirty

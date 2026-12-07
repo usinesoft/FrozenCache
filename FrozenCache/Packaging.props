@@ -4,8 +4,9 @@
     packaged; Messages is shipped inside FrozenCache.Client). CacheClient sets its PackageId and Description, and
     has its own README.md for nuget.org.
 
-    The version is given when packing: release.yml packs with -p:Version=<release version>, the same version as
-    the GitHub release and the Rust crate. A local "dotnet pack" gives 0.0.0-dev, never to be pushed.
+    The version is given when packing: CI (dotnet-desktop.yml) packs with -p:Version=<version>, the version of a
+    v<version> tag being released (the same as the GitHub release's and the Rust crate's), or 0.0.0-ci.<run number>.
+    A local "dotnet pack" gives 0.0.0-dev, never to be pushed.
   -->
   <PropertyGroup>
     <Version>0.0.0-dev</Version>

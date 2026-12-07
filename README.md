@@ -622,14 +622,26 @@ GitHub releases contain three packages:
 | `FrozenCache-<version>-portable.zip` | Framework-dependent assemblies | [ASP.NET Core Runtime 10](https://dotnet.microsoft.com/download/dotnet/10.0) (server) / .NET Runtime 10 (PerfTest), any OS and architecture |
 
 Each package contains a `FrozenCache/` (server) and a `PerfTest/` directory. The portable build
-is started with `dotnet FrozenCache.dll`.
-
-The release workflow (`release.yml`, run by hand with the version) also publishes the clients with
-the same version: [`FrozenCache.Client`](https://www.nuget.org/packages/FrozenCache.Client) on
+is started with `dotnet FrozenCache.dll`. The release also has the clients' packages, published
+with the same version: [`FrozenCache.Client`](https://www.nuget.org/packages/FrozenCache.Client) on
 nuget.org (the `CacheClient` and `Messages` assemblies, for .NET 8 and 10, with symbols and
 SourceLink) and [`frozencache-client`](https://crates.io/crates/frozencache-client) on crates.io.
-It needs the repository secrets `NUGET_API_KEY` and `CARGO_REGISTRY_TOKEN`; untick "Publish the
-clients" to release the server alone.
+
+### Making a release
+
+Push a tag `v<version>` on a commit of `main`:
+
+```bash
+git tag v1.3.0
+git push origin v1.3.0
+```
+
+CI builds and tests that commit, with the tag's version on the binaries and the clients, then
+creates the GitHub release and publishes the clients. A version with a suffix (`v1.3.0-beta.1`) is
+a pre-release. Publishing needs the repository secrets `NUGET_API_KEY` (nuget.org) and
+`CARGO_REGISTRY_TOKEN` (crates.io). A version can't be published twice: if a publishing job fails,
+re-run that job only. Other CI runs build the same packages, versioned `0.0.0-ci.<run number>`,
+as artifacts of the run only.
 
 ### Building a package locally
 
@@ -788,9 +800,8 @@ JSON types used by the server's HTTP endpoints must be registered on the source-
 `JsonSerializerContext` in `FrozenCache/Program.cs`, since the executable is AOT-compiled.
 
 CI (`.github/workflows/dotnet-desktop.yml`) runs the tests in Debug and Release, then publishes
-the AOT and portable builds. The `Release` workflow is started manually with a version number:
-it tags the commit of the latest successful `main` build and attaches that build's packages to a
-GitHub release.
+the AOT and portable builds and packs the .NET and Rust clients. A `v<version>` tag also releases
+them (see [Making a release](#making-a-release)).
 
 ---
 

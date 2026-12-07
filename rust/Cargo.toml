@@ -3,7 +3,7 @@ resolver = "3"
 members = ["frozencache-client", "perftest"]
 
 [workspace.package]
-# set from the release version when publishing (.github/workflows/release.yml), like the .NET package's
+# set by CI (.github/workflows/dotnet-desktop.yml) from the v<version> tag being released, like the .NET package's
 version = "0.1.0"
 edition = "2024"
 # slice::as_chunks

@@ -48,8 +48,11 @@ The .NET client ships as one NuGet package, `FrozenCache.Client` (`dotnet pack F
 project reference whose assembly `CacheClient.csproj` puts into the package (target `IncludeMessagesInPackage`), so
 `CacheClient.csproj` must repeat `Messages`' package references. Shared package metadata, symbols and SourceLink are in
 `FrozenCache/Packaging.props`, imported by `CacheClient` only. The Rust `frozencache-client` crate is published from
-`rust/` (`perftest` has `publish = false`). `release.yml` publishes both with the release's version (`-p:Version`, and the
-`[workspace.package]` version rewritten), so the version numbers in the repository (`0.0.0-dev`, `0.1.0`) are never released.
+`rust/` (`perftest` has `publish = false`). CI (`dotnet-desktop.yml`) builds the server packages, the `.nupkg` and the `.crate`
+on every run, versioned `0.0.0-ci.<run number>`; pushing a tag `v<version>` on a commit of `main` builds them with that version
+(`-p:Version`, and the `[workspace.package]` version rewritten) and releases them: GitHub release, nuget.org, crates.io
+(secrets `NUGET_API_KEY`, `CARGO_REGISTRY_TOKEN`). There is no other release workflow. The version numbers in the repository
+(`0.0.0-dev`, `0.1.0`) are never released.
 
 `build-package.ps1` (repo root; Windows PowerShell 5.1 or `pwsh`) publishes the server and PerfTest as Native AOT
 Release for the current OS, as CI's `publish-aot` job does, builds the Rust `perftest` (`cargo build --release`;
