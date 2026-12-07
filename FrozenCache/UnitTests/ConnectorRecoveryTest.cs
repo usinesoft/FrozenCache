@@ -83,6 +83,39 @@ public class ConnectorRecoveryTest
         Assert.That(documents, Has.Count.EqualTo(1));
     }
 
+    /// <summary>
+    /// A pool disposed before its watchdog task has even started (a busy thread pool, an Aggregator disposed
+    /// right after being created) must not throw: the watchdog task must not end as cancelled.
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task DisposingRightAfterCreationDoesNotThrow(bool disposeAsync)
+    {
+        // many pools created and disposed at once keep the thread pool busy, so that some are disposed before
+        // their watchdog task starts
+        var errors = 0;
+        var threads = Enumerable.Range(0, 2 * Environment.ProcessorCount).Select(_ => Task.Run(async () =>
+        {
+            for (var i = 0; i < 25; i++)
+            {
+                var pool = new ConnectorPool(1, "localhost", _server!.Port);
+                try
+                {
+                    if (disposeAsync) await pool.DisposeAsync();
+                    else pool.Dispose();
+                }
+                catch (Exception)
+                {
+                    Interlocked.Increment(ref errors);
+                }
+            }
+        })).ToArray();
+
+        await WithinSeconds(Task.WhenAll(threads), 60, "creating and disposing the pools");
+
+        Assert.That(errors, Is.Zero, "disposing a pool should never throw");
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public async Task CallsAfterDisposeFailInsteadOfRetrying(bool disposeAsync)

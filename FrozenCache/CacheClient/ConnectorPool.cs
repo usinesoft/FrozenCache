@@ -107,8 +107,10 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
         var tk = _cancellationTokenSource.Token;
 
-        // Start the watchdog task to monitor the connection status and reconnect if necessary.
-        _watchDogTask = Task.Run(() => RunWatchDog(watchDogFrequencyInMilliseconds, tk), tk);
+        // Start the watchdog task to monitor the connection status and reconnect if necessary. Not Task.Run's
+        // token: cancelled before the task started, it would end the task as cancelled, and Dispose, waiting for
+        // it, would throw. RunWatchDog stops on its own when the token is cancelled and never throws.
+        _watchDogTask = Task.Run(() => RunWatchDog(watchDogFrequencyInMilliseconds, tk), CancellationToken.None);
     }
 
     /// <summary>
