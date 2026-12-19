@@ -83,6 +83,7 @@ jobs:
       if: matrix.configuration == 'Debug'
       uses: actions/upload-artifact@v4
       with:
+        retention-days: 7
         name: coverage
         path: coverage/*.xml
 
@@ -218,6 +219,7 @@ jobs:
     - name: Upload ${{ matrix.rid }} binaries
       uses: actions/upload-artifact@v4
       with:
+        retention-days: 7
         name: ${{ matrix.rid }}-binaries
         path: publish/${{ matrix.rid }}
 
@@ -256,6 +258,7 @@ jobs:
     - name: Upload portable binaries
       uses: actions/upload-artifact@v4
       with:
+        retention-days: 7
         name: portable-binaries
         path: publish/portable
 
@@ -280,6 +283,7 @@ jobs:
     - name: Upload the package
       uses: actions/upload-artifact@v4
       with:
+        retention-days: 7
         name: nuget
         path: nupkg
 
@@ -320,6 +324,7 @@ jobs:
     - name: Upload the crate
       uses: actions/upload-artifact@v4
       with:
+        retention-days: 7
         name: crate
         path: rust/target/package/*.crate
 
