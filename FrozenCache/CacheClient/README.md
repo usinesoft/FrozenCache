@@ -8,11 +8,15 @@ The client talks to one server or to several replicas of the same data:
 
 - feeds go to every connected replica in parallel, as one new version;
 - reads are spread across the replicas that have the latest version, and move to another replica when one fails;
-- connections are pooled, and a watchdog reconnects to a replica when it is back;
+- connections are pooled, and a watchdog reconnects to a replica when it is back; queries by primary key share a few
+  multiplexed connections per server (many queries in flight on each), with servers that support them;
 - an optional local LRU cache answers repeated primary-key lookups without a round trip, and is cleared by each
   new version.
 
 Targets .NET 8 and .NET 10. Use the same version of the client and the server.
+
+On Linux, don't set `DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1` in an application that uses this client: parts
+of it read and write sockets synchronously, which can block for good on the runtime's socket threads.
 
 ## Install
 

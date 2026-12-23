@@ -9,6 +9,12 @@
 //! * **Batches** of documents, used by feeds (client to server) and streams (server to client): an 8-byte
 //!   header (`i32` payload length, `i32` item count), then each item as `i32` size, `i32` key count, the keys as
 //!   `i64`, and the raw document bytes. An empty batch (`0, 0`) ends the sequence.
+//!
+//! A connection opened with [`Message::Multiplex`] (echoed by the server) is **multiplexed**: from then on every
+//! frame, both ways, has a [`TAGGED_HEADER_SIZE`]-byte header (message type with [`TAGGED_FLAG`] set, body length,
+//! request id: see [`encode_tagged_header`]), and any number of point requests (get by primary key, ping,
+//! collections description) may be in flight, answered by id in any order. Feeds and streams are not served on such
+//! a connection. This client does not open multiplexed connections yet (classic connections are still served).
 
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -31,6 +37,48 @@ const MAX_INCOMING_BATCH_PAYLOAD: usize = 256 * 1024 * 1024;
 /// Size of a message header: message type, then body length (both `i32`, little-endian).
 pub const HEADER_SIZE: usize = 8;
 
+/// Set in the message type of every frame of a multiplexed connection.
+pub const TAGGED_FLAG: i32 = 0x4000_0000;
+
+/// Size of a multiplexed frame header: message type (with [`TAGGED_FLAG`]), body length, request id (`u32`), all
+/// little-endian.
+pub const TAGGED_HEADER_SIZE: usize = 12;
+
+/// Largest answer body on a multiplexed connection.
+pub const MAX_MULTIPLEXED_ANSWER_BODY: usize = 64 * 1024 * 1024;
+
+/// The header of a multiplexed frame.
+pub fn encode_tagged_header(
+    message_type: MessageType,
+    body_length: usize,
+    request_id: u32,
+) -> [u8; TAGGED_HEADER_SIZE] {
+    let mut header = [0u8; TAGGED_HEADER_SIZE];
+    header[0..4].copy_from_slice(&((message_type as i32) | TAGGED_FLAG).to_le_bytes());
+    header[4..8].copy_from_slice(&(body_length as i32).to_le_bytes());
+    header[8..12].copy_from_slice(&request_id.to_le_bytes());
+    header
+}
+
+/// Parses a multiplexed frame header: message type, body length and request id.
+pub fn decode_tagged_header(header: [u8; TAGGED_HEADER_SIZE]) -> Result<(MessageType, usize, u32)> {
+    let raw_type = i32::from_le_bytes(header[0..4].try_into().unwrap());
+    let size = i32::from_le_bytes(header[4..8].try_into().unwrap());
+    let request_id = u32::from_le_bytes(header[8..12].try_into().unwrap());
+
+    if raw_type & TAGGED_FLAG == 0 {
+        return Err(Error::Protocol(format!(
+            "untagged frame type {raw_type} on a multiplexed connection"
+        )));
+    }
+    let message_type = MessageType::from_i32(raw_type & !TAGGED_FLAG)
+        .ok_or_else(|| Error::Protocol(format!("unknown message type {raw_type}")))?;
+    if size < 0 || size as usize > MAX_MULTIPLEXED_ANSWER_BODY {
+        return Err(Error::Protocol(format!("invalid message size {size}")));
+    }
+    Ok((message_type, size as usize, request_id))
+}
+
 /// Values of the .NET `MessageType` enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -47,6 +95,7 @@ pub enum MessageType {
     CollectionsDescription = 11,
     StreamAllDataRequest = 12,
     StreamBySecondaryIndexRequest = 13,
+    Multiplex = 14,
 }
 
 impl MessageType {
@@ -65,6 +114,7 @@ impl MessageType {
             11 => CollectionsDescription,
             12 => StreamAllDataRequest,
             13 => StreamBySecondaryIndexRequest,
+            14 => Multiplex,
             _ => return None,
         })
     }
@@ -162,6 +212,8 @@ impl CollectionInformation {
 pub enum Message {
     Ping,
     GetCollectionsDescriptionRequest,
+    /// Opens a multiplexed connection (no body; the server echoes it): see the module documentation.
+    Multiplex,
     CreateCollectionRequest(CreateCollectionRequest),
     BeginFeedRequest(BeginFeedRequest),
     QueryByPrimaryKey(QueryByPrimaryKey),
@@ -177,6 +229,7 @@ impl Message {
     pub fn message_type(&self) -> MessageType {
         match self {
             Message::Ping => MessageType::Ping,
+            Message::Multiplex => MessageType::Multiplex,
             Message::GetCollectionsDescriptionRequest => {
                 MessageType::GetCollectionsDescriptionRequest
             }
@@ -194,7 +247,9 @@ impl Message {
 
     fn encode_body(&self) -> Result<Vec<u8>> {
         let body = match self {
-            Message::Ping | Message::GetCollectionsDescriptionRequest => Ok(Vec::new()),
+            Message::Ping | Message::GetCollectionsDescriptionRequest | Message::Multiplex => {
+                Ok(Vec::new())
+            }
             Message::CreateCollectionRequest(m) => rmp_serde::to_vec(m),
             Message::BeginFeedRequest(m) => rmp_serde::to_vec(m),
             Message::QueryByPrimaryKey(m) => rmp_serde::to_vec(m),
@@ -247,6 +302,7 @@ impl Message {
 
         Ok(match message_type {
             MessageType::Ping => Message::Ping,
+            MessageType::Multiplex => Message::Multiplex,
             MessageType::GetCollectionsDescriptionRequest => {
                 Message::GetCollectionsDescriptionRequest
             }
@@ -456,6 +512,39 @@ mod tests {
         assert_wire_compatible(
             Message::GetCollectionsDescriptionRequest,
             "0a00000000000000",
+        );
+        assert_wire_compatible(Message::Multiplex, "0e00000000000000");
+    }
+
+    #[test]
+    fn multiplexed_frame_header() {
+        // MultiplexedConnectionTest.TheHeaderRoundTrips
+        let header = encode_tagged_header(MessageType::QueryResponse, 1234, 0xDEAD_BEEF);
+        assert_eq!(header.to_vec(), hex("08000040d2040000efbeadde"));
+        assert_eq!(
+            decode_tagged_header(header).unwrap(),
+            (MessageType::QueryResponse, 1234, 0xDEAD_BEEF)
+        );
+
+        let classic: [u8; TAGGED_HEADER_SIZE] = hex("080000000100000000000000").try_into().unwrap();
+        assert!(decode_tagged_header(classic).is_err());
+    }
+
+    #[test]
+    fn query_answer_written_by_the_server() {
+        // MultiplexedConnectionTest.TheServerWritesTheDocumentsCountOn32Bits: the documents' array has a 32-bit
+        // count (array 32), not the shortest form
+        let frame = hex("080000001400000093c3dd00000001c4036f6e65a7706572736f6e73");
+        let (message_type, size) =
+            Message::decode_header(frame[..HEADER_SIZE].try_into().unwrap()).unwrap();
+        assert_eq!(size, frame.len() - HEADER_SIZE);
+        assert_eq!(
+            Message::decode_body(message_type, &frame[HEADER_SIZE..]).unwrap(),
+            Message::QueryResponse(ResultWithData {
+                single_answer: true,
+                objects_data: vec![ByteBuf::from(b"one".to_vec())],
+                collection_name: Some("persons".into()),
+            })
         );
     }
 

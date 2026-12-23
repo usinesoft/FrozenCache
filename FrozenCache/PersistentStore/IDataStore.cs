@@ -44,6 +44,18 @@ public interface IDataStore
     public List<byte[]> GetByPrimaryKey(string collectionName, long keyValue);
 
     /// <summary>
+    /// Gives every document whose primary key is <paramref name="keyValue"/> to <paramref name="sink"/>, read in
+    /// place from the mapped file: no array per document. Returns their count.
+    /// </summary>
+    public int ReadByPrimaryKey(string collectionName, long keyValue, IDocumentSink sink)
+    {
+        var documents = GetByPrimaryKey(collectionName, keyValue);
+        foreach (var document in documents)
+            sink.Add(document);
+        return documents.Count;
+    }
+
+    /// <summary>
     /// Enumerates every document currently in a collection's active version, in on-disk order, each paired
     /// with its primary key. Any other key information a caller needs is expected to already be present in
     /// the serialized data itself.

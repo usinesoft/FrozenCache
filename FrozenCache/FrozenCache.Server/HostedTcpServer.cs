@@ -20,7 +20,7 @@ using ILogger = Microsoft.Extensions.Logging.ILogger;
 
 namespace FrozenCache.Server;
 
-public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, IOptions<ServerSettings> configuration)
+public partial class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, IOptions<ServerSettings> configuration)
     : IHostedService
 {
     private IDataStore Store { get; } = store;
@@ -138,6 +138,7 @@ public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, 
     private async Task ClientLoop(CancellationToken cancellationToken, TcpClient client)
     {
         Stream? stream = null;
+        AnswerBuffer? answers = null;
 
         try
         {
@@ -167,6 +168,20 @@ public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, 
                     continue;
                 }
 
+                if (message is MultiplexRequest)
+                {
+                    // from now on, multiplexed framing both ways (see Multiplexing)
+                    await stream.WriteMessageAsync(message, cancellationToken);
+                    await MultiplexedLoop(stream, cancellationToken);
+                    return;
+                }
+
+                // Point requests are short: answered on the thread that received them (the socket's polling thread
+                // with inline completions, see SocketTuning). The others (feeds, streams, collection changes) run
+                // long or block: moved to the thread pool first, so they don't hold the other sockets of that thread.
+                if (message is not (QueryByPrimaryKey or GetCollectionsDescriptionRequest))
+                    await Task.Yield();
+
                 switch (message)
                 {
                     case BeginFeedRequest beginFeedRequest:
@@ -188,7 +203,8 @@ public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, 
                         await stream.WriteMessageAsync(collections, cancellationToken);
                         break;
                     case QueryByPrimaryKey queryRequest:
-                        await ProcessSimpleQuery(queryRequest, stream, cancellationToken);
+                        await ProcessSimpleQuery(queryRequest, stream, answers ??= new AnswerBuffer(),
+                            cancellationToken);
                         break;
                     case StreamAllDataRequest streamAllDataRequest:
                         await ProcessStreamAllData(streamAllDataRequest, stream, cancellationToken);
@@ -233,6 +249,8 @@ public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, 
         {
             if (stream != null)
                 await stream.DisposeAsync();
+
+            answers?.Release();
 
             client.Close();
         }
@@ -298,30 +316,45 @@ public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, 
         }
     }
 
-    private async Task ProcessSimpleQuery(QueryByPrimaryKey queryRequest, Stream stream, CancellationToken ct)
+    /// <summary>
+    ///     Answers a query on a classic connection: one <see cref="ResultWithData" /> (single answer) written straight
+    ///     from the store (see <see cref="AnswerBuffer" />), or a failed <see cref="StatusResponse" />.
+    /// </summary>
+    private async Task ProcessSimpleQuery(QueryByPrimaryKey queryRequest, Stream stream, AnswerBuffer answers,
+        CancellationToken ct)
     {
+        answers.BeginFrame(false);
         try
         {
             if (IsNullOrWhiteSpace(queryRequest.CollectionName))
                 throw new CacheException("Collection name is required in QueryByPrimaryKey request");
 
-            var result = new ResultWithData { CollectionName = queryRequest.CollectionName };
-
-            var temp = new List<byte[]>();
+            answers.BeginDocuments();
 
             foreach (var keyValue in queryRequest.PrimaryKeyValues)
-                temp.AddRange(Store.GetByPrimaryKey(queryRequest.CollectionName, keyValue));
+            {
+                Store.ReadByPrimaryKey(queryRequest.CollectionName, keyValue, answers);
+                if (answers.BodyLength > MaxClassicAnswerBody)
+                    throw new CacheException(
+                        $"The answer is larger than {MaxClassicAnswerBody} bytes: query fewer keys at a time");
+            }
 
-            result.ObjectsData = temp.ToArray();
-
-
-            result.SingleAnswer = true; //single message containing multiple items
-
-            await stream.WriteMessageAsync(result, ct);
+            answers.EndDocuments(queryRequest.CollectionName);
+            answers.EndFrame(MessageType.QueryResponse, 0);
         }
         catch (Exception e)
         {
-            await stream.WriteMessageAsync(new StatusResponse { Success = false, ErrorMessage = e.Message }, ct);
+            answers.CancelFrame();
+            WriteStatus(answers, false, 0, e.Message);
+        }
+
+        try
+        {
+            await stream.WriteAsync(answers.Written, ct);
+        }
+        finally
+        {
+            answers.Clear();
         }
     }
 
@@ -357,6 +390,9 @@ public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, 
         }
 
         await stream.WriteMessageAsync(new StatusResponse(), ct);
+        // what follows reads or writes the socket synchronously: never on a socket polling thread (inline completions,
+        // see SocketTuning), which the awaited write above may have resumed on, and which a blocking call would stall
+        await Task.Yield();
 
         Logger.LogInformation("Streaming all data for collection {Collection}", collectionName);
 
@@ -436,6 +472,9 @@ public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, 
         }
 
         await stream.WriteMessageAsync(new StatusResponse(), ct);
+        // what follows reads or writes the socket synchronously: never on a socket polling thread (inline completions,
+        // see SocketTuning), which the awaited write above may have resumed on, and which a blocking call would stall
+        await Task.Yield();
 
         Logger.LogInformation("Streaming collection {Collection} by index {Index}={Key}",
             collectionName, request.IndexName, request.KeyValue);
@@ -559,6 +598,9 @@ public class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> logger, 
             // If we reach this point, we can start the feeding process. Let the client know about it
             await stream.WriteMessageAsync(new StatusResponse(), CancellationToken.None);
             streaming = true;
+            // what follows reads or writes the socket synchronously: never on a socket polling thread (inline completions,
+            // see SocketTuning), which the awaited write above may have resumed on, and which a blocking call would stall
+            await Task.Yield();
 
             Logger.LogInformation("Begin feeding collection {Collection}. New version is {Version}",
                 beginRequest.CollectionName, beginRequest.CollectionVersion);

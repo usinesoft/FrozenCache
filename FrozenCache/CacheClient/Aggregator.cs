@@ -198,6 +198,21 @@ public class Aggregator : IDisposable, IAsyncDisposable
     /// </param>
     private async Task<Connector> Get(string? collectionName = null)
     {
+        var pool = ChoosePool(collectionName);
+
+        if (pool.IsConnected)
+            return await pool.Get();
+
+        // If the selected pool is not connected, try to get from another pool
+        return await Get(collectionName);
+    }
+
+    /// <summary>
+    /// The replica the next request goes to (round robin), as described for <see cref="Get"/>; it may have lost its
+    /// connection meanwhile. Throws <see cref="InvalidOperationException"/> if no replica is connected.
+    /// </summary>
+    private ConnectorPool ChoosePool(string? collectionName)
+    {
         var connected = _pools.Where(x => x.IsConnected).ToArray();
 
         if (connected.Length == 0)
@@ -223,11 +238,24 @@ public class Aggregator : IDisposable, IAsyncDisposable
 
         _lastServer = (_lastServer + 1) % candidates.Length; // Round-robin selection
 
-        if (pool.IsConnected)
-            return await pool.Get();
+        return pool;
+    }
 
-        // If the selected pool is not connected, try to get from another pool
-        return await Get(collectionName);
+    /// <summary>
+    /// Multiplexed connections per replica for queries by primary key (default 4; see
+    /// <see cref="ConnectorPool.GetMultiplexed"/>): each carries any number of concurrent queries, so concurrent
+    /// callers do not wait for a free connector. 0 sends every query on a classic connector, as servers that do not
+    /// support multiplexing get anyway. Set it before the first query.
+    /// </summary>
+    public int MultiplexedConnections
+    {
+        get => _pools[0].MultiplexedConnections;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            foreach (var pool in _pools)
+                pool.MultiplexedConnections = value;
+        }
     }
 
     private void Return(Connector connector)
@@ -394,18 +422,34 @@ public class Aggregator : IDisposable, IAsyncDisposable
     {
         while (true)
         {
+            ConnectorPool pool;
             Connector connector;
             try
             {
-                connector = await Get(collection);
+                pool = ChoosePool(collection);
+
+                var multiplexed = pool.GetMultiplexed();
+                if (multiplexed != null)
+                {
+                    try
+                    {
+                        return await multiplexed.QueryByPrimaryKey(collection, keys);
+                    }
+                    catch (Exception e) when (IsConnectionFailure(e))
+                    {
+                        Debug.Print($"QueryByPrimaryKey : replica {pool.Address} failed, trying another one: {e.Message}");
+                        pool.MarkAsNotConnected();
+                        continue;
+                    }
+                }
+
+                connector = await pool.Get();
             }
             catch (InvalidOperationException) when (_pools.Any(p => p.IsConnected))
             {
                 // the selected replica went down meanwhile, but another one is still connected
                 continue;
             }
-
-            var pool = _pools.First(p => p.Address == connector.Address);
 
             try
             {

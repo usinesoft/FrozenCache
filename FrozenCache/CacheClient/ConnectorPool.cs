@@ -62,12 +62,40 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
     private readonly CancellationTokenSource _cancellationTokenSource = new();
 
     /// <summary>
+    ///     Multiplexed connections opened on demand by <see cref="GetMultiplexed" /> (null slots: not opened yet, or
+    ///     closed), used in turn. Replaced by an empty array when the connection is lost.
+    /// </summary>
+    private volatile MultiplexedConnector?[] _multiplexed = [];
+
+    private readonly object _multiplexedLock = new();
+
+    private int _nextMultiplexed;
+
+    /// <summary>The server closed the connection on a multiplexing request: an older server.</summary>
+    private volatile bool _multiplexingNotSupported;
+
+    /// <summary>
+    ///     After a failed open (server reachable, connection refused or TLS failure...), no new attempt before this
+    ///     time (<see cref="Environment.TickCount64" />): queries use classic connectors meanwhile instead of each
+    ///     trying to connect.
+    /// </summary>
+    private long _multiplexedRetryAfter;
+
+    /// <summary>
+    ///     Number of multiplexed connections to this server (default 4), each carrying any number of concurrent point
+    ///     queries: see <see cref="GetMultiplexed" />. 0 turns multiplexing off. Set it before the first query.
+    /// </summary>
+    public int MultiplexedConnections { get; set; } = 4;
+
+    /// <summary>
     ///     Closes the idle connectors and completes their channel, which fails the callers waiting for one. With
     ///     <paramref name="reopen" />, a new empty channel takes its place, for the connectors of the next
     ///     reconnection; otherwise (on dispose) the pool stays closed.
     /// </summary>
     private void ClosePool(bool reopen)
     {
+        CloseMultiplexed();
+
         var closed = reopen ? Interlocked.Exchange(ref _pool, Channel.CreateUnbounded<Connector>()) : _pool;
 
         closed.Writer.TryComplete();
@@ -282,6 +310,10 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
 
     private void InternalConnect()
     {
+        // the server may have been upgraded meanwhile
+        _multiplexingNotSupported = false;
+        _multiplexedRetryAfter = 0;
+
         for (var i = 0; i < _capacity; i++)
         {
             var connector = new Connector(_server, _port, _useSsl, _validateServerCertificate);
@@ -340,6 +372,84 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
         {
             throw NotConnected();
         }
+    }
+
+    /// <summary>
+    ///     A multiplexed connection to this server, shared by every caller (point queries only), or null when
+    ///     multiplexing is off, not supported by the server, or can't be opened now: the caller then uses a classic
+    ///     connector from <see cref="Get" />. Connections are opened on first use and used in turn. After a connection
+    ///     failure on one, call <see cref="MarkAsNotConnected" />, as with a classic connector.
+    /// </summary>
+    public MultiplexedConnector? GetMultiplexed()
+    {
+        var count = MultiplexedConnections;
+        if (count <= 0 || _multiplexingNotSupported || !IsConnected || _disposed)
+            return null;
+
+        var slots = _multiplexed;
+        if (slots.Length == count)
+        {
+            var connector = slots[(int)((uint)Interlocked.Increment(ref _nextMultiplexed) % (uint)count)];
+            if (connector is { IsHealthy: true })
+                return connector;
+        }
+
+        return OpenMultiplexed(count);
+    }
+
+    private MultiplexedConnector? OpenMultiplexed(int count)
+    {
+        lock (_multiplexedLock)
+        {
+            if (_multiplexingNotSupported || !IsConnected || _disposed)
+                return null;
+
+            var slots = _multiplexed;
+            if (slots.Length != count)
+            {
+                slots = new MultiplexedConnector?[count];
+                _multiplexed = slots;
+            }
+
+            var index = (int)((uint)_nextMultiplexed % (uint)count);
+            var connector = slots[index];
+            if (connector is { IsHealthy: true })
+                return connector;
+
+            if (Environment.TickCount64 < _multiplexedRetryAfter)
+                return null;
+
+            connector?.Dispose();
+            slots[index] = null;
+
+            var opened = new MultiplexedConnector(_server, _port, _useSsl, _validateServerCertificate);
+            if (opened.Connect())
+            {
+                slots[index] = opened;
+                return opened;
+            }
+
+            if (opened.NotSupported)
+                _multiplexingNotSupported = true;
+            else
+                _multiplexedRetryAfter = Environment.TickCount64 + 1000;
+
+            opened.Dispose();
+            return null;
+        }
+    }
+
+    private void CloseMultiplexed()
+    {
+        MultiplexedConnector?[] closed;
+        lock (_multiplexedLock)
+        {
+            closed = _multiplexed;
+            _multiplexed = [];
+        }
+
+        foreach (var connector in closed)
+            connector?.Dispose();
     }
 
     private static InvalidOperationException NotConnected() =>

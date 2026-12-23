@@ -40,68 +40,16 @@ public sealed class Connector(string host, int port, bool useSsl = false, bool v
 
         LastError = null;
 
-        try
+        _stream = ConnectionOpener.Open(host, port, useSsl, validateServerCertificate, out var client, out var error);
+        if (_stream == null)
         {
-            // accept hostname, IPV4 or IPV6 address
-
-            if (!IPAddress.TryParse(host, out var address))
-                address = Dns.GetHostEntry(host).AddressList.FirstOrDefault(x=>x.AddressFamily == AddressFamily.InterNetwork);
-
-            if (address == null)
-                throw new CacheException($"Unable to resolve host:{address}");
-
-
-            _client = new TcpClient();
-
-
-            _client.Connect(address, port);
-
-
-            _client.NoDelay = true; // Disable Nagle's algorithm for low latency
-
-            if (!_client.Connected)
-            {
-                LastError = $"Could not connect to {host}:{port}";
-                return false;
-            }
-
-            var networkStream = _client.GetStream();
-
-            if (useSsl)
-            {
-                var sslStream = new SslStream(networkStream, false,
-                    validateServerCertificate ? null : (_, _, _, _) => true);
-
-                try
-                {
-                    sslStream.AuthenticateAsClient(host);
-                }
-                catch (Exception ex) when (ex is AuthenticationException or IOException)
-                {
-                    // A plain-text server responding to a TLS ClientHello (or a certificate that fails
-                    // validation) both surface here. Either way, tell the caller exactly what to check.
-                    LastError =
-                        $"SSL handshake with {host}:{port} failed: {ex.Message}. This client has useSsl=true - " +
-                        "check that the server has ServerSettings:UseSsl enabled with a valid certificate.";
-                    sslStream.Dispose();
-                    _client.Close();
-                    return false;
-                }
-
-                _stream = sslStream;
-            }
-            else
-            {
-                _stream = networkStream;
-            }
-
-            return true;
+            LastError = error;
+            client?.Dispose();
+            return false;
         }
-        catch (SocketException ex)
-        {
-            LastError = $"Could not connect to {host}:{port}: {ex.Message}";
-            return false; // Connection failed, return false
-        }
+
+        _client = client;
+        return true;
     }
 
     public async Task CreateCollection(string collectionName, string primaryKey, params string[] otherIndexes)

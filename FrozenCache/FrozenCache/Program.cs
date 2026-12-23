@@ -12,8 +12,9 @@ internal static class Program
 {
     public static void Main(string[] args)
     {
+        // before the first socket: the runtime reads the switch once
+        SocketTuning.EnableInlineCompletions();
 
-        
         // when run in Windows service mode, by default the working directory is C:\Windows\System32
         var currentDirectory = AppContext.BaseDirectory;
         Directory.SetCurrentDirectory(currentDirectory);

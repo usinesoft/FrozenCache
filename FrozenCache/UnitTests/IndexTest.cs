@@ -180,4 +180,28 @@ public class IndexTest
 
         Assert.That(total, Is.EqualTo(2 * (1000 + 1001)));
     }
+
+    [Test]
+    public void OrderedIndexKeepsEveryEntryAcrossItsBuildChunks()
+    {
+        // entries added, then more again after PostProcess (the build chunks start at 1M entries)
+        var index = new OrderedIndex();
+        for (long k = 0; k < 10_000; k++)
+            index.Add(k % 2500, new IndexEntry { PrimaryKey = k });
+        index.PostProcess();
+
+        for (long k = 10_000; k < 13_000; k++)
+            index.Add(k % 2500, new IndexEntry { PrimaryKey = k });
+        index.PostProcess();
+
+        Assert.That(index.ObjectCount, Is.EqualTo(13_000));
+        var all = index.GetAll().ToList();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(all.Select(p => p.Value.PrimaryKey).Order(), Is.EqualTo(Enumerable.Range(0, 13_000).Select(i => (long)i)));
+            Assert.That(all.All(p => p.Key == p.Value.PrimaryKey % 2500), Is.True);
+            Assert.That(all.Select(p => p.Key), Is.Ordered);
+            Assert.That(index.Find(7).ToArray().Select(e => e.PrimaryKey).Order(), Is.EqualTo(new long[] { 7, 2507, 5007, 7507, 10007, 12507 }));
+        }
+    }
 }

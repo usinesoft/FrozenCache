@@ -13,5 +13,8 @@ public enum MessageType
     GetCollectionsDescriptionRequest = 10,
     CollectionsDescription = 11,
     StreamAllDataRequest = 12,
-    StreamBySecondaryIndexRequest = 13
+    StreamBySecondaryIndexRequest = 13,
+
+    /// <summary>Opens a multiplexed connection: see <see cref="Multiplexing" />.</summary>
+    Multiplex = 14
 }

@@ -515,6 +515,39 @@ public sealed class CollectionStore : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
+    ///     Gives the documents of a primary key to <paramref name="sink" /> as spans over the mapped file (no copy
+    ///     here; valid only during the call). Lock-free like <see cref="GetByFirstKey" />.
+    /// </summary>
+    public unsafe int ReadByFirstKey(long keyValue, IDocumentSink sink)
+    {
+        var start = Stopwatch.GetTimestamp();
+
+        if (!_isReadOnly)
+            throw new InvalidOperationException(ErrorMessages.CollectionStoreNotSealed);
+
+        var entries = _primaryIndex.Find(keyValue);
+
+        foreach (var entry in entries)
+        {
+            var handle = _views[entry.FileIndex].SafeMemoryMappedViewHandle;
+            byte* pointer = null;
+            handle.AcquirePointer(ref pointer);
+            try
+            {
+                sink.Add(new ReadOnlySpan<byte>(pointer + entry.OffsetInFile, entry.Length));
+            }
+            finally
+            {
+                handle.ReleasePointer();
+            }
+        }
+
+        Monitor.Record(entries.Length, Stopwatch.GetElapsedTime(start));
+
+        return entries.Length;
+    }
+
+    /// <summary>
     ///     Enumerates every document whose value at the given key position (0 = primary, 1.. = secondary
     ///     indexes, in declaration order) equals <paramref name="keyValue" />, paired with its primary key so
     ///     the caller can still identify each match. Holds a read lease for the entire enumeration (see

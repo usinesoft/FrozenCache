@@ -114,6 +114,9 @@ Not yet aligned with the .NET client, which changed since this port:
 - **The .NET local cache serves only single-key queries.** A .NET query for several keys goes straight to the
   server in one request; here, it goes through the cache, with one request per missing key.
 - **The .NET local cache keeps every document of a key**, so it also works for duplicate primary keys; here, one.
+- **The .NET client sends primary-key queries on multiplexed connections** (many queries in flight on each; the
+  protocol module has the message type and frame header); here, each query takes a pooled connection, which the
+  server still serves.
 
 ## Connector: one connection
 

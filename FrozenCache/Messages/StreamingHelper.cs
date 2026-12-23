@@ -39,6 +39,7 @@ public static class StreamingHelper
             {
                 case MessageType.Ping:
                 case MessageType.GetCollectionsDescriptionRequest:
+                case MessageType.Multiplex:
                     // messages that do not have body
                     break;
 
@@ -77,7 +78,7 @@ public static class StreamingHelper
 
             BitConverter.TryWriteBytes(header.AsSpan(0, 4), (int)message.Type);
 
-            var size = message.Type == MessageType.Ping? 0:(int)_memoryStream.Position;
+            var size = message.Type is MessageType.Ping or MessageType.Multiplex ? 0 : (int)_memoryStream.Position;
 
             BitConverter.TryWriteBytes(header.AsSpan(4, 4), size);
 
@@ -125,6 +126,7 @@ public static class StreamingHelper
                     // first the empty messages that do not have body so they do not need deserialization
                     MessageType.Ping => new PingMessage(),
                     MessageType.GetCollectionsDescriptionRequest => new GetCollectionsDescriptionRequest(),
+                    MessageType.Multiplex => new MultiplexRequest(),
                     MessageType.CollectionsDescription => MessagePackSerializer.Deserialize<CollectionsDescription>(buffer.AsSpan(0, size)),
                     MessageType.BeginFeedRequest => MessagePackSerializer.Deserialize<BeginFeedRequest>(buffer.AsSpan(0, size)),
                     MessageType.CreateCollectionRequest => MessagePackSerializer.Deserialize<CreateCollectionRequest>(buffer),

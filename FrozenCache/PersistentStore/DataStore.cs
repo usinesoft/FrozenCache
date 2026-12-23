@@ -309,6 +309,11 @@ public sealed class DataStore : IDataStore, IAsyncDisposable, IDisposable
         return _collectionStores[collectionName].GetByFirstKey(keyValue);
     }
 
+    public int ReadByPrimaryKey(string collectionName, long keyValue, IDocumentSink sink)
+    {
+        return _collectionStores[collectionName].ReadByFirstKey(keyValue, sink);
+    }
+
     public IEnumerable<(long PrimaryKey, byte[] Data)> StreamAllData(string collectionName)
     {
         return _collectionStores[collectionName].GetAllItems();

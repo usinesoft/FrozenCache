@@ -130,6 +130,15 @@ tests and tools can depend on the server engine without dragging in the web host
   separate from the single-message framing above.
 - `PingMessage` and a few request types have no body — they're special-cased in `StreamingHelper` since a
   zero-length MessagePack payload is skipped entirely for latency.
+- **Multiplexed connections** (`Messages/Multiplexing.cs`): a client sends `MultiplexRequest` (type 14, no body) as
+  its first message and the server echoes it; from then on every frame both ways has a 12-byte header (type with
+  `Multiplexing.TaggedFlag` 0x40000000 set, body length, request id) and any number of point requests (get by
+  primary key, ping, collections description) are in flight, answered by id in any order. Feeds and streams are not
+  served there (answered by a failed `StatusResponse`): they keep classic connections. Bodies are the usual
+  MessagePack; requests up to 1 MiB (`MaxRequestBody`), answers up to 64 MiB (`MaxAnswerBody`; classic answers stay
+  within 1 MiB, the classic readers' limit). An older server closes the connection on type 14, and the client falls
+  back to classic connections. `rust/` mirrors the type and header (vectors in `MultiplexedConnectionTest`); the Rust
+  client itself still uses classic connections.
 
 ## Storage engine (`PersistentStore`)
 
@@ -145,6 +154,12 @@ tests and tools can depend on the server engine without dragging in the web host
   `IndexType`/`ServerSettings.PrimaryIndexType`: `DictionaryIndex` (fast, more memory) and `OrderedIndex` (slower,
   less memory). Non-primary keys in `Item.Keys` are stored in the header but are not currently independently
   indexed/queryable.
+- `IIndex.Find(key)` gives a key's entries as a `ReadOnlySpan<IndexEntry>` without allocating (a slice of
+  `OrderedIndex`'s sorted arrays, or `DictionaryIndex`'s own slot); `Get` builds a list from it. `OrderedIndex` drops
+  its build lists in `PostProcess` (keeping them cost as much memory as the index again).
+- `IDataStore.ReadByPrimaryKey(collection, key, IDocumentSink)` hands each document to the sink as a span over the
+  mapped file (`CollectionStore.ReadByFirstKey`; the default interface method copies through `GetByPrimaryKey`): the
+  server writes query answers from it without an array per document. Like `GetByFirstKey`, it takes no read lease.
 - Feeding is append-only and single-pass: `CollectionStore.StoreNewDocument` writes sequentially, and
   `EndOfFeed`/`CreateIndexes` runs index post-processing only once at the end — collections are not incrementally
   updatable mid-feed.
@@ -163,12 +178,38 @@ tests and tools can depend on the server engine without dragging in the web host
 - Each accepted TCP connection runs its own `ClientLoop` task reading one `IMessage` at a time and dispatching
   by type; a feed session (`BeginFeedRequest`) switches the same connection into a long-lived streaming mode via
   `ReadItems`/an internal bounded `Channel<FeedItem>` until the client sends an end-of-batch marker.
+- A `MultiplexRequest` switches the connection to `MultiplexedLoop` (`HostedTcpServer.Multiplexed.cs`) for good: it
+  reads through a 64 KiB buffer, answers every complete request inline on the loop (point requests are short), and
+  sends the answers of everything that came in together in one write (or every 1 MiB). After 50 µs on one batch
+  (`InlineBatchTime`) it sends what it has and runs the rest of the batch on the thread pool.
+- **Inline socket completions** (`SocketTuning.EnableInlineCompletions`, first line of `Program.Main`): on Linux the
+  server sets `DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1` unless it is already set (0 turns it off; no effect
+  on Windows), so the code after a receive runs on the socket's polling thread instead of a thread-pool hop. Measured
+  on an 8-thread Linux server (3 servers + client, 20M items): gets +42% multiplexed at 64 in flight (163K → 231K/s),
+  +12% classic, +53-58% at 1 in flight; queries unchanged. Rule: nothing slow or blocking on a polling thread. Point
+  requests are answered there; any other request first moves to the thread pool (`Task.Yield` in `ClientLoop`), and
+  feeds and streams yield again after their acknowledgement, because they read or write the socket synchronously:
+  a synchronous socket call on a polling thread waits for that same thread and never returns.
+- Query answers (`ResultWithData`, both kinds of connection) are written by hand into an `AnswerBuffer` (pooled,
+  one per connection): the documents are copied once, from the mapped file into the answer, and the documents'
+  array header always has a 32-bit count (patched at the end; valid MessagePack, decoded by the .NET and Rust
+  clients alike).
 - Working directory is force-reset to `AppContext.BaseDirectory` at startup because Windows Service hosting
   defaults to `C:\Windows\System32`.
 
 ## Client (`CacheClient`)
 
 - `Connector` is a single TCP connection wrapper (one request/response or one feed session at a time).
+  `MultiplexedConnector` is a multiplexed connection (see the wire protocol): thread-safe, many point queries in
+  flight, a waiter per request id completed by its read loop (continuations on the thread pool), frames queued while
+  a write is in progress sent together in the next one; a connection failure fails every request in flight
+  (`ConnectionClosedException` or the I/O error) and leaves it unhealthy. `ConnectorPool.GetMultiplexed()` opens up to
+  `MultiplexedConnections` (default 4) on demand and hands them out in turn (null when off, not supported by the
+  server, or not connectable now); `Aggregator.QueryRawDataByPrimaryKey` uses one when it can, else a classic
+  connector, and `Aggregator.MultiplexedConnections` (0 = off) sets it on every pool. Both connectors open their
+  socket (and TLS) through `ConnectionOpener`. The client reads and writes sockets synchronously in places (feeds,
+  connection setup): an application must not turn inline socket completions on (a 20M-item feed hung for good on
+  Linux with them).
   `ConnectorPool` pools multiple `Connector`s to one server and runs a background watchdog that pings and
   reconnects on failure, flipping `IsConnected`. `Aggregator` fans a logical operation out across multiple
   `ConnectorPool`s (replicas) — reads round-robin across connected pools, feeds go to *all* pools in parallel,
