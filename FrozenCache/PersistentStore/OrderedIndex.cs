@@ -2,70 +2,70 @@
 
 public sealed class OrderedIndex : IIndex
 {
-    
     /// <summary>
-    /// Temporary storage
+    ///     Temporary storage while the index is built, released by <see cref="PostProcess" /> (null afterwards).
+    ///     The lists grow as needed: a large initial capacity would be kept for the index's whole life.
     /// </summary>
-    private readonly List<long> _temporaryKeysList = new(100_000_000);
-    
-    private readonly List<IndexEntry> _temporaryValuesList = new(100_000_000);
+    private List<long>? _temporaryKeysList = new();
+
+    private List<IndexEntry>? _temporaryValuesList = new();
 
     private long[] _keys = [];
-    
-    private IndexEntry[] _values =[];
+
+    private IndexEntry[] _values = [];
 
     public void Add(long key, IndexEntry newEntry)
     {
-        _temporaryKeysList.Add(key);
-        _temporaryValuesList.Add(newEntry);
+        // an Add after PostProcess starts from the current content, so a new PostProcess keeps it
+        (_temporaryKeysList ??= new List<long>(_keys)).Add(key);
+        (_temporaryValuesList ??= new List<IndexEntry>(_values)).Add(newEntry);
     }
+
     public void PostProcess()
     {
+        if (_temporaryKeysList is null || _temporaryValuesList is null)
+            return;
+
         _keys = _temporaryKeysList.ToArray();
         _values = _temporaryValuesList.ToArray();
 
-        _temporaryKeysList.Clear();
-        _temporaryValuesList.Clear();
+        // drop the lists, not just Clear them: Clear keeps their capacity, as much memory as the arrays again
+        _temporaryKeysList = null;
+        _temporaryValuesList = null;
 
         ObjectCount = _keys.Length;
 
         Array.Sort(_keys, _values);
     }
+
     public int ObjectCount { get; private set; }
     public int NonUniqueKeys => 0;
-    public List<IndexEntry> Get(long keyValue)
-    { 
-        List<IndexEntry> result = new();
 
-        int index = Array.BinarySearch(_keys, keyValue);
+    public List<IndexEntry> Get(long keyValue) => [.. Find(keyValue)];
 
-        if (index >= 0)
+    /// <summary>
+    ///     The entries for the key, without allocation: a slice of the sorted entries (empty if none).
+    /// </summary>
+    public ReadOnlySpan<IndexEntry> Find(long keyValue)
+    {
+        var keys = _keys;
+
+        // first position with a key >= keyValue
+        int low = 0, high = keys.Length;
+        while (low < high)
         {
-            result.Add(_values[index]);
-            
-            // for non-unique keys, we would need to check adjacent entries in the sorted array
-            if(index > 0 && _keys[index - 1] == keyValue)
-            {
-                int i = index - 1;
-                while (i >= 0 && _keys[i] == keyValue)
-                {
-                    result.Add(_values[i]);
-                    i--;
-                }
-            }
-            
-            if(index < _keys.Length - 1 && _keys[index + 1] == keyValue)
-            {
-                int i = index + 1;
-                while (i < _keys.Length && _keys[i] == keyValue)
-                {
-                    result.Add(_values[i]);
-                    i++;
-                }
-            }
+            var mid = (int)((uint)(low + high) >> 1);
+            if (keys[mid] < keyValue)
+                low = mid + 1;
+            else
+                high = mid;
         }
 
-        return result;
+        var end = low;
+        while (end < keys.Length && keys[end] == keyValue)
+            end++;
+
+        return new ReadOnlySpan<IndexEntry>(_values, low, end - low);
     }
 
     public IEnumerable<KeyValuePair<long, IndexEntry>> GetAll()

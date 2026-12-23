@@ -1,4 +1,6 @@
-﻿namespace PersistentStore;
+﻿using System.Runtime.InteropServices;
+
+namespace PersistentStore;
 
 /// <summary>
 ///     An index on a key that is mostly discriminant. This means that most of the time the key is unique, but not always.
@@ -65,25 +67,18 @@ public sealed class DictionaryIndex : IIndex
 
     public int NonUniqueKeys { get; private set; }
 
-    public List<IndexEntry> Get(long keyValue)
+    public List<IndexEntry> Get(long keyValue) => [.. Find(keyValue)];
+
+    public ReadOnlySpan<IndexEntry> Find(long keyValue)
     {
-        List<IndexEntry> result = new();
-
-
-        // first search in the unique key collection
-        if (_byMostDiscriminantKeyUnique.TryGetValue(keyValue, out var value))
-        {
-            result.Add(value);
-            return result;
-        }
+        // first search in the unique key collection: a one-entry span over the dictionary's own slot
+        // (the dictionary no longer changes once the index is built)
+        ref var value = ref CollectionsMarshal.GetValueRefOrNullRef(_byMostDiscriminantKeyUnique, keyValue);
+        if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref value))
+            return new ReadOnlySpan<IndexEntry>(ref value);
 
         // if not found, search in the duplicate key collection
-        if (_byMostDiscriminantKey.TryGetValue(keyValue, out var values))
-            foreach (var entry in values)
-                result.Add(entry);
-
-
-        return result;
+        return _byMostDiscriminantKey.TryGetValue(keyValue, out var values) ? values : [];
     }
 
     public IEnumerable<KeyValuePair<long, IndexEntry>> GetAll()

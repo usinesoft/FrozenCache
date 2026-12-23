@@ -23,6 +23,12 @@ internal interface IIndex
     List<IndexEntry> Get(long keyValue);
 
     /// <summary>
+    ///   The entries for the specified key, without allocation (empty if none). Valid after <see cref="PostProcess" />,
+    ///   until the next <see cref="Add" />.
+    /// </summary>
+    ReadOnlySpan<IndexEntry> Find(long keyValue);
+
+    /// <summary>
     ///   Enumerates every (key, entry) pair currently in the index, including duplicate keys.
     /// </summary>
     IEnumerable<KeyValuePair<long, IndexEntry>> GetAll();

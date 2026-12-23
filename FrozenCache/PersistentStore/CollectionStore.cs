@@ -502,9 +502,9 @@ public sealed class CollectionStore : IAsyncDisposable, IDisposable
         if (!_isReadOnly)
             throw new InvalidOperationException(ErrorMessages.CollectionStoreNotSealed);
 
-        List<byte[]> result = new();
+        var entries = _primaryIndex.Find(keyValue);
 
-        var entries = _primaryIndex.Get(keyValue);
+        List<byte[]> result = new(entries.Length);
 
         foreach (var indexEntry in entries)
             result.Add(LoadDocument(indexEntry));
@@ -541,7 +541,8 @@ public sealed class CollectionStore : IAsyncDisposable, IDisposable
 
         var index = GetIndex(keyPosition);
 
-        foreach (var entry in index.Get(keyValue))
+        // a span can not live across a yield: copy the matches once, at their exact count
+        foreach (var entry in index.Find(keyValue).ToArray())
             yield return (entry.PrimaryKey, LoadDocument(entry));
     }
 

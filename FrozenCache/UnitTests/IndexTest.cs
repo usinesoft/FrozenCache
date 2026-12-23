@@ -82,4 +82,102 @@ public class IndexTest
         Assert.That(all, Is.EqualTo(expected), "GetAll should return one entry per Add call, including duplicate keys");
         Assert.That(all.Count, Is.EqualTo(index.ObjectCount));
     }
+
+    private static IEnumerable<TestCaseData> FindCases()
+    {
+        long[] keys = [1, 1, 1, 2, -1, 4, 4, long.MinValue, long.MaxValue];
+        foreach (var key in new long[] { 1, 2, -1, 4, 0, 3, 5, long.MinValue, long.MaxValue })
+            yield return new TestCaseData(key, keys);
+    }
+
+    [TestCaseSource(nameof(FindCases))]
+    public void FindReturnsExactlyTheEntriesOfTheKey(long key, long[] keys)
+    {
+        var entries = keys.Select(k => (Key: k, Entry: new IndexEntry { PrimaryKey = k })).ToList();
+        var expected = entries.Where(e => e.Key == key).Select(e => e.Entry).ToList();
+
+        var ordered = new OrderedIndex();
+        var dictionary = new DictionaryIndex();
+        foreach (var (k, entry) in entries)
+        {
+            ordered.Add(k, entry);
+            dictionary.Add(k, entry);
+        }
+        ordered.PostProcess();
+        dictionary.PostProcess();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(ordered.Find(key).ToArray(), Is.EquivalentTo(expected), "ordered Find");
+            Assert.That(ordered.Get(key), Is.EquivalentTo(expected), "ordered Get");
+            Assert.That(dictionary.Find(key).ToArray(), Is.EquivalentTo(expected), "dictionary Find");
+            Assert.That(dictionary.Get(key), Is.EquivalentTo(expected), "dictionary Get");
+        }
+    }
+
+    [Test]
+    public void FindOnAnEmptyIndexIsEmpty()
+    {
+        var ordered = new OrderedIndex();
+        var dictionary = new DictionaryIndex();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(ordered.Find(42).IsEmpty, Is.True);
+            Assert.That(dictionary.Find(42).IsEmpty, Is.True);
+            ordered.PostProcess();
+            dictionary.PostProcess();
+            Assert.That(ordered.Find(42).IsEmpty, Is.True);
+            Assert.That(dictionary.Find(42).IsEmpty, Is.True);
+        }
+    }
+
+    [Test]
+    public void OrderedIndexKeepsItsContentWhenAddingAfterPostProcess()
+    {
+        var index = new OrderedIndex();
+        index.Add(2, new IndexEntry());
+        index.Add(1, new IndexEntry());
+        index.PostProcess();
+
+        index.Add(3, new IndexEntry());
+        index.Add(1, new IndexEntry());
+        index.PostProcess();
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(index.ObjectCount, Is.EqualTo(4));
+            Assert.That(index.Find(1).Length, Is.EqualTo(2));
+            Assert.That(index.Find(2).Length, Is.EqualTo(1));
+            Assert.That(index.Find(3).Length, Is.EqualTo(1));
+        }
+    }
+
+    [Test]
+    public void FindDoesNotAllocate()
+    {
+        var ordered = new OrderedIndex();
+        var dictionary = new DictionaryIndex();
+        for (long k = 0; k < 1000; k++)
+        {
+            ordered.Add(k % 100, new IndexEntry());
+            dictionary.Add(k, new IndexEntry());
+        }
+        dictionary.Add(7, new IndexEntry());
+        ordered.PostProcess();
+        dictionary.PostProcess();
+
+        // warm up (JIT, tiering), then measure
+        var total = 0;
+        for (var round = 0; round < 2; round++)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (long k = 0; k < 1000; k++)
+                total += ordered.Find(k).Length + dictionary.Find(k).Length;
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            if (round == 1)
+                Assert.That(allocated, Is.Zero);
+        }
+
+        Assert.That(total, Is.EqualTo(2 * (1000 + 1001)));
+    }
 }
