@@ -144,6 +144,10 @@ public partial class HostedTcpServer
                 WriteQueryAnswer(body, answers, true, id, Multiplexing.MaxAnswerBody, names);
                 break;
 
+            case MessageType.QueryBySecondaryIndexRequest:
+                WriteSecondaryIndexAnswer(body, answers, id, names);
+                break;
+
             case MessageType.GetCollectionsDescriptionRequest:
                 answers.BeginFrame(true);
                 try
@@ -160,8 +164,70 @@ public partial class HostedTcpServer
                 break;
 
             default:
-                WriteStatus(answers, true, id, $"{type} is not served on a multiplexed connection");
+                WriteStatus(answers, true, id, $"{type}{Multiplexing.NotServedSuffix}");
                 break;
+        }
+    }
+
+    /// <summary>
+    ///     Answers a <see cref="MessageType.QueryBySecondaryIndexRequest" /> ([collection, index, key]) like a query
+    ///     by primary key: one <see cref="ResultWithData" /> written straight from the store, or a failed
+    ///     <see cref="StatusResponse" /> (also when the answer would pass <see cref="Multiplexing.MaxAnswerBody" />:
+    ///     the client then streams it).
+    /// </summary>
+    private void WriteSecondaryIndexAnswer(ReadOnlyMemory<byte> body, AnswerBuffer answers, uint id,
+        CollectionNameCache names)
+    {
+        answers.BeginFrame(true);
+        try
+        {
+            var span = body.Span;
+            string? collectionName = null;
+            string? indexName = null;
+            long keyValue;
+            var reader = new MessagePackReader(span);
+            try
+            {
+                if (reader.ReadArrayHeader() < 3)
+                    throw new CacheException("Collection, index and key are required in a query by secondary index");
+
+                if (!reader.TryReadNil())
+                {
+                    var length = (int)reader.ReadStringHeader();
+                    collectionName = names.Get(span.Slice((int)reader.BytesConsumed, length));
+                    reader.ReadRaw(length); // skips the name
+                }
+
+                indexName = reader.ReadString();
+                keyValue = reader.ReadInt64();
+            }
+            finally
+            {
+                reader.Dispose();
+            }
+
+            if (IsNullOrWhiteSpace(collectionName))
+                throw new CacheException(ErrorMessages.CollectionNameIsRequired);
+
+            if (IsNullOrWhiteSpace(indexName))
+                throw new CacheException("Index name is required");
+
+            var metadata = Store.GetCollectionMetadata(collectionName) ??
+                           throw new CacheException(ErrorMessages.CollectionDoesNotExist(collectionName));
+
+            if (metadata.LastVersion == null)
+                throw new CacheException(ErrorMessages.CollectionHasNoDataToStream(collectionName));
+
+            answers.BeginDocuments();
+            answers.MaxBody = Multiplexing.MaxAnswerBody;
+            Store.ReadBySecondaryIndex(collectionName, indexName, keyValue, answers);
+            answers.EndDocuments(collectionName);
+            answers.EndFrame(MessageType.QueryResponse, id);
+        }
+        catch (Exception e)
+        {
+            answers.CancelFrame();
+            WriteStatus(answers, true, id, e.Message);
         }
     }
 

@@ -64,6 +64,95 @@ public class MultiplexedConnectionTest
         _store.CreateCollection(new CollectionMetadata(LongName, "id"));
         _store.FeedCollection(LongName, "v001",
             Enumerable.Range(0, 1000).Select(i => new Item(Encoding.UTF8.GetBytes($"item {i}"), i)).ToList());
+
+        // orders by customer: customer i % 10, one of them with the large document too
+        _store.CreateCollection(new CollectionMetadata("orders", "id", "customer"));
+        _store.FeedCollection("orders", "v001",
+            Enumerable.Range(0, 200).Select(i => new Item(Encoding.UTF8.GetBytes($"order {i}"), i, i % 10))
+                .Append(new Item(Large, 1000, 3)).ToList());
+    }
+
+    private static async Task<List<byte[]>> StreamClassic(Connector classic, string collection, string index, long key)
+    {
+        var documents = new List<byte[]>();
+        await foreach (var (_, data) in classic.StreamBySecondaryIndex(collection, index, key))
+            documents.Add(data);
+        return documents;
+    }
+
+    [TestCase(0L, 20)]
+    [TestCase(3L, 21)]
+    [TestCase(42L, 0)]
+    public async Task ClassicAndMultiplexedSecondaryIndexAnswersAreTheSame(long customer, int count)
+    {
+        using var classic = NewClassic();
+        using var multiplexed = NewMultiplexed();
+
+        var expected = await StreamClassic(classic, "orders", "customer", customer);
+        var actual = await multiplexed.QueryBySecondaryIndex("orders", "customer", customer);
+
+        Assert.That(expected, Has.Count.EqualTo(count));
+        Assert.That(Sorted(actual), Is.EqualTo(Sorted(expected)));
+
+        // the primary key is an index too
+        var byId = await multiplexed.QueryBySecondaryIndex("orders", "id", 7);
+        Assert.That(byId.Select(d => Encoding.UTF8.GetString(d)), Is.EqualTo(new[] { "order 7" }));
+    }
+
+    [TestCase("unknown", "customer")]
+    [TestCase("orders", "unknown")]
+    public async Task ASecondaryIndexErrorLeavesTheConnectionUsable(string collection, string index)
+    {
+        using var multiplexed = NewMultiplexed();
+
+        var error = Assert.ThrowsAsync<CacheException>(() => multiplexed.QueryBySecondaryIndex(collection, index, 1));
+        Assert.That(error, Is.Not.InstanceOf<ConnectionClosedException>());
+
+        Assert.That(multiplexed.SecondaryQueriesNotServed, Is.False);
+        Assert.That(await multiplexed.QueryBySecondaryIndex("orders", "customer", 1), Has.Count.EqualTo(20));
+    }
+
+    [Test]
+    [CancelAfter(60_000)]
+    public async Task AnAnswerOverTheMultiplexedLimitIsStreamedByTheAggregator(CancellationToken token)
+    {
+        // 1000 documents of 70 KB with one key: 70 MB, over the 64 MiB of one multiplexed answer
+        _store.CreateCollection(new CollectionMetadata("big", "id", "group"));
+        _store.FeedCollection("big", "v001", Enumerable.Range(0, 1000).Select(i => new Item(Large, i, 1)).ToList());
+
+        using var multiplexed = NewMultiplexed();
+        var error = Assert.ThrowsAsync<CacheException>(() => multiplexed.QueryBySecondaryIndex("big", "group", 1));
+        Assert.That(error!.Message, Does.Contain("larger than"));
+        Assert.That(await multiplexed.Ping(), Is.True);
+
+        using var aggregator = new Aggregator(2, false, true, 10_000, ("localhost", _server!.Port));
+        aggregator.RegisterTypedCollection<byte[]>("big", b => b, b => b, _ => 0, _ => 1);
+        var documents = await aggregator.QueryBySecondaryKey<byte[]>("big", "group", 1).WaitAsync(token);
+
+        Assert.That(documents, Has.Count.EqualTo(1000));
+        Assert.That(documents.All(d => d.SequenceEqual(Large)), Is.True);
+    }
+
+    [TestCase(0)]
+    [TestCase(4)]
+    public async Task TheAggregatorQueriesBySecondaryKeyWithOrWithoutMultiplexing(int multiplexedConnections)
+    {
+        using var aggregator = new Aggregator(2, false, true, 10_000, ("localhost", _server!.Port));
+        aggregator.MultiplexedConnections = multiplexedConnections;
+        aggregator.RegisterTypedCollection<string>("orders", Encoding.UTF8.GetBytes, Encoding.UTF8.GetString,
+            _ => 0, _ => 0);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 100)
+            .Select(i => aggregator.QueryBySecondaryKey<string>("orders", "customer", i % 10)));
+
+        for (var i = 0; i < results.Length; i++)
+        {
+            var orders = results[i].Where(o => o.StartsWith("order ", StringComparison.Ordinal)).ToList();
+            Assert.That(orders, Has.Count.EqualTo(20));
+            Assert.That(orders.All(o => int.Parse(o[6..]) % 10 == i % 10), Is.True);
+        }
+
+        Assert.ThrowsAsync<CacheException>(() => aggregator.QueryBySecondaryKey<string>("orders", "unknown", 1));
     }
 
     private MultiplexedConnector NewMultiplexed()

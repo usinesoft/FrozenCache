@@ -3,8 +3,8 @@
 namespace Messages;
 
 /// <summary>
-///     Framing of a multiplexed connection, on which any number of point requests (get by primary key, ping,
-///     collections description) may be in flight, answered in any order.
+///     Framing of a multiplexed connection, on which any number of point requests (get by primary key, query by
+///     secondary index in one answer, ping, collections description) may be in flight, answered in any order.
 ///     <para>
 ///         The client opens it with a <see cref="MultiplexRequest" /> (classic 8-byte header, type
 ///         <see cref="MessageType.Multiplex" />, no body); the server echoes it. From then on, both ways, every frame
@@ -28,6 +28,12 @@ public static class Multiplexing
 
     /// <summary>Largest answer body on a multiplexed connection (a get of many keys).</summary>
     public const int MaxAnswerBody = 64 * 1024 * 1024;
+
+    /// <summary>
+    ///     End of the error message of a request a server does not serve on a multiplexed connection ("{type} is not
+    ///     served ..."), older servers included: the client then sends it on a classic connection.
+    /// </summary>
+    public const string NotServedSuffix = " is not served on a multiplexed connection";
 
     public static void WriteHeader(Span<byte> destination, MessageType type, int bodyLength, uint requestId)
     {

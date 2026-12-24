@@ -8,8 +8,9 @@ The client talks to one server or to several replicas of the same data:
 
 - feeds go to every connected replica in parallel, as one new version;
 - reads are spread across the replicas that have the latest version, and move to another replica when one fails;
-- connections are pooled, and a watchdog reconnects to a replica when it is back; queries by primary key share a few
-  multiplexed connections per server (many queries in flight on each), with servers that support them;
+- connections are pooled, and a watchdog reconnects to a replica when it is back; queries by primary key, and by
+  secondary key as a list (`QueryBySecondaryKey`), share a few multiplexed connections per server (many queries in
+  flight on each), with servers that support them;
 - an optional local LRU cache answers repeated primary-key lookups without a round trip, and is cleared by each
   new version.
 

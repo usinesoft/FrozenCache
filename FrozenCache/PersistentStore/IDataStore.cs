@@ -75,6 +75,22 @@ public interface IDataStore
     public IEnumerable<(long PrimaryKey, byte[] Data)> StreamBySecondaryIndex(string collectionName, string indexName, long keyValue);
 
     /// <summary>
+    /// Gives every document whose value at the named index equals <paramref name="keyValue"/> to
+    /// <paramref name="sink"/>, read in place like <see cref="ReadByPrimaryKey"/>. Returns their count.
+    /// </summary>
+    public int ReadBySecondaryIndex(string collectionName, string indexName, long keyValue, IDocumentSink sink)
+    {
+        var count = 0;
+        foreach (var (_, data) in StreamBySecondaryIndex(collectionName, indexName, keyValue))
+        {
+            sink.Add(data);
+            count++;
+        }
+
+        return count;
+    }
+
+    /// <summary>
     /// Create a new version of a collection and index it in memory.
     /// The collection must already exist. This new version will be available when iteration ends;
     /// </summary>

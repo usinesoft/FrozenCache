@@ -140,6 +140,56 @@ public sealed class MultiplexedConnector(
         return waiter.Task;
     }
 
+    /// <summary>
+    ///     Set once the server answered that it does not serve queries by secondary index on this connection (an
+    ///     older server): send them on a classic connector.
+    /// </summary>
+    public bool SecondaryQueriesNotServed { get; private set; }
+
+    /// <summary>
+    ///     The documents whose value at the index <paramref name="indexName" /> equals <paramref name="keyValue" />,
+    ///     in one answer (<see cref="MessageType.QueryBySecondaryIndexRequest" />). An error reported by the server
+    ///     (unknown collection or index, an answer over <see cref="Multiplexing.MaxAnswerBody" />, a server that does
+    ///     not serve it: <see cref="SecondaryQueriesNotServed" />) throws a <see cref="CacheException" />.
+    /// </summary>
+    public async Task<List<byte[]>> QueryBySecondaryIndex(string collection, string indexName, long keyValue)
+    {
+        var waiter = new QueryWaiter();
+
+        // [collection name, index name, key value]
+        var body = new MessagePackWriter();
+        byte[]? bytes = null;
+        try
+        {
+            body.WriteArrayHeader(3);
+            body.WriteString(collection);
+            body.WriteString(indexName);
+            body.WriteInt64(keyValue);
+
+            var length = (int)body.BytesWritten;
+            bytes = ArrayPool<byte>.Shared.Rent(length);
+            body.WriteTo(bytes.AsSpan(0, length));
+            Send(MessageType.QueryBySecondaryIndexRequest, waiter, bytes.AsSpan(0, length));
+        }
+        finally
+        {
+            body.Dispose();
+            if (bytes != null)
+                ArrayPool<byte>.Shared.Return(bytes);
+        }
+
+        try
+        {
+            return await waiter.Task.ConfigureAwait(false);
+        }
+        catch (CacheException e) when (e is not ConnectionClosedException &&
+                                       e.Message.EndsWith(Multiplexing.NotServedSuffix, StringComparison.Ordinal))
+        {
+            SecondaryQueriesNotServed = true;
+            throw;
+        }
+    }
+
     /// <summary>True if the server answers.</summary>
     public async Task<bool> Ping()
     {

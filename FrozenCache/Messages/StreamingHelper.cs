@@ -26,11 +26,14 @@ public static class StreamingHelper
             _buffer = new byte[1024 * 1024];
             _memoryStream = new MemoryStream(_buffer);
         }
-        
+
 
         _memoryStream.Seek(0, SeekOrigin.Begin);
 
-        var header = ArrayPool<byte>.Shared.Rent(8);
+        // The body is serialized into this thread's buffer, then copied with its header into a frame of its own,
+        // sent in one write: the thread-static buffer must not be used across an await (the method may resume on
+        // another thread, and while a send is pending this thread may serialize the next message into it).
+        byte[]? frame = null;
         try
         {
 
@@ -76,22 +79,20 @@ public static class StreamingHelper
 
             
 
-            BitConverter.TryWriteBytes(header.AsSpan(0, 4), (int)message.Type);
-
             var size = message.Type is MessageType.Ping or MessageType.Multiplex ? 0 : (int)_memoryStream.Position;
 
-            BitConverter.TryWriteBytes(header.AsSpan(4, 4), size);
+            frame = ArrayPool<byte>.Shared.Rent(8 + size);
+            BitConverter.TryWriteBytes(frame.AsSpan(0, 4), (int)message.Type);
+            BitConverter.TryWriteBytes(frame.AsSpan(4, 4), size);
+            _buffer.AsSpan(0, size).CopyTo(frame.AsSpan(8));
 
             // for rented arrays, we need to ensure we write the exact size
-            await stream.WriteAsync(header.AsMemory(0,8), ct);
-            await stream.WriteAsync(_buffer.AsMemory(0, size), ct);
-
-
-
+            await stream.WriteAsync(frame.AsMemory(0, 8 + size), ct);
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(header);
+            if (frame != null)
+                ArrayPool<byte>.Shared.Return(frame);
         }
             
     }

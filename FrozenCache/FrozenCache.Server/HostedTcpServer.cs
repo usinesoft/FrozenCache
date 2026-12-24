@@ -471,15 +471,18 @@ public partial class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> 
             return;
         }
 
-        await stream.WriteMessageAsync(new StatusResponse(), ct);
-        // what follows reads or writes the socket synchronously: never on a socket polling thread (inline completions,
-        // see SocketTuning), which the awaited write above may have resumed on, and which a blocking call would stall
+        // The acknowledgement, the batches and the end marker are gathered (not disposed: that would close the
+        // connection), so a small answer, the usual one, goes out in one write instead of three.
+        var buffered = new BufferedStream(stream, 64 * 1024);
+        await buffered.WriteMessageAsync(new StatusResponse(), ct);
+        // what follows writes the socket synchronously: never on a socket polling thread (inline completions, see
+        // SocketTuning), which this method may run on, and which a blocking call would stall
         await Task.Yield();
 
-        Logger.LogInformation("Streaming collection {Collection} by index {Index}={Key}",
+        Logger.LogDebug("Streaming collection {Collection} by index {Index}={Key}",
             collectionName, request.IndexName, request.KeyValue);
 
-        var writer = new BinaryWriter(stream, Encoding.UTF8, true);
+        var writer = new BinaryWriter(buffered, Encoding.UTF8, true);
 
         const int maxMessagesPerBatch = 5_000; // 5_000 items per batch
 
@@ -505,7 +508,10 @@ public partial class HostedTcpServer(IDataStore store, ILogger<HostedTcpServer> 
             if (batchSize != 0) // if the last one was not empty, write an empty batch as the end marker
                 _batchSerializer.Serialize(writer, Array.Empty<FeedItem>());
 
-            Logger.LogInformation("Finished streaming collection {Collection} by index {Index}", collectionName,
+            writer.Flush();
+            buffered.Flush();
+
+            Logger.LogDebug("Finished streaming collection {Collection} by index {Index}", collectionName,
                 request.IndexName);
         }
         catch (Exception e)

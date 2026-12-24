@@ -319,6 +319,16 @@ public sealed class DataStore : IDataStore, IAsyncDisposable, IDisposable
         return _collectionStores[collectionName].GetAllItems();
     }
 
+    public int ReadBySecondaryIndex(string collectionName, string indexName, long keyValue, IDocumentSink sink)
+    {
+        var metadata = _metadataByCollection[collectionName];
+
+        var position = metadata.GetIndexPosition(indexName) ??
+                       throw new CacheException(ErrorMessages.CollectionHasNoIndexNamed(collectionName, indexName));
+
+        return _collectionStores[collectionName].ReadByKey(position, keyValue, sink);
+    }
+
     public IEnumerable<(long PrimaryKey, byte[] Data)> StreamBySecondaryIndex(string collectionName, string indexName, long keyValue)
     {
         var metadata = _metadataByCollection[collectionName];

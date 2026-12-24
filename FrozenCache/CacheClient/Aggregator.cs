@@ -485,7 +485,9 @@ public class Aggregator : IDisposable, IAsyncDisposable
     /// <summary>
     /// All the documents whose value for the index <paramref name="indexName"/> equals <paramref name="keyValue"/>,
     /// deserialized as <typeparamref name="T"/> (see <see cref="RegisterTypedCollection{T}"/>). The whole result is
-    /// held in memory; use <see cref="StreamBySecondaryKey{T}"/> for large ones. If a replica fails part way
+    /// held in memory; use <see cref="StreamBySecondaryKey{T}"/> for large ones. Sent in one request on a
+    /// multiplexed connection, answered in one frame, as queries by primary key; streamed on a classic connector when
+    /// that is not possible (multiplexing off, an older server, an answer over 64 MiB). If a replica fails part way
     /// through, the query is restarted on another one.
     /// </summary>
     /// <param name="collection">Collection name.</param>
@@ -494,6 +496,14 @@ public class Aggregator : IDisposable, IAsyncDisposable
     public async Task<List<T>> QueryBySecondaryKey<T>(string collection, string indexName, long keyValue)
     {
         var deserializer = GetDeserializer<T>();
+
+        if (await TryQueryMultiplexed(collection, indexName, keyValue) is { } documents)
+        {
+            var typed = new List<T>(documents.Count);
+            foreach (var data in documents)
+                typed.Add((T)deserializer(data));
+            return typed;
+        }
 
         while (true)
         {
@@ -510,6 +520,44 @@ public class Aggregator : IDisposable, IAsyncDisposable
                 // the replica is now marked as disconnected, so the next attempt goes to another one
                 Debug.Print($"QueryBySecondaryKey : replica failed during the query, retrying: {e.Message}");
             }
+        }
+    }
+
+    /// <summary>
+    /// A query by secondary key in one answer on a multiplexed connection, as queries by primary key go: no
+    /// connector held, no thread blocked while the server answers. Null when it can not be answered so (no
+    /// multiplexed connection, an older server, an answer over <see cref="Multiplexing.MaxAnswerBody"/>, an error
+    /// reported by the server, or a connection failure, the replica then marked as disconnected): the caller streams
+    /// the documents instead, which reports the server's errors as before.
+    /// </summary>
+    private async Task<List<byte[]>?> TryQueryMultiplexed(string collection, string indexName, long keyValue)
+    {
+        ConnectorPool pool;
+        try
+        {
+            pool = ChoosePool(collection);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+
+        if (pool.GetMultiplexed() is not { SecondaryQueriesNotServed: false } multiplexed)
+            return null;
+
+        try
+        {
+            return await multiplexed.QueryBySecondaryIndex(collection, indexName, keyValue);
+        }
+        catch (Exception e) when (IsConnectionFailure(e))
+        {
+            Debug.Print($"QueryBySecondaryKey : replica {pool.Address} failed, streaming from another one: {e.Message}");
+            pool.MarkAsNotConnected();
+            return null;
+        }
+        catch (CacheException)
+        {
+            return null;
         }
     }
 

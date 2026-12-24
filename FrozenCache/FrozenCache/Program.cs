@@ -41,10 +41,9 @@ internal static class Program
 
         var builder = WebApplication.CreateSlimBuilder(args);
 
+        // levels from Logging:LogLevel, as without Serilog (Information by default)
         builder.Host.UseSerilog((context, configuration) =>
-            configuration.MinimumLevel.Information()
-                .MinimumLevel.Override("Microsoft", Serilog.Events.LogEventLevel.Information)
-                .MinimumLevel.Override("System", Serilog.Events.LogEventLevel.Information)
+            configuration.ApplyLevels(context.Configuration)
                 .Enrich.FromLogContext()
                 .WriteTo.Console()
                 .WriteTo.File($"{logPath}/log.txt", rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7)

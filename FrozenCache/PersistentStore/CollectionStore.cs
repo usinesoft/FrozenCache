@@ -518,14 +518,24 @@ public sealed class CollectionStore : IAsyncDisposable, IDisposable
     ///     Gives the documents of a primary key to <paramref name="sink" /> as spans over the mapped file (no copy
     ///     here; valid only during the call). Lock-free like <see cref="GetByFirstKey" />.
     /// </summary>
-    public unsafe int ReadByFirstKey(long keyValue, IDocumentSink sink)
+    public int ReadByFirstKey(long keyValue, IDocumentSink sink) => ReadByKey(0, keyValue, sink);
+
+    /// <summary>
+    ///     Gives the documents whose value at the given key position (0 = primary, 1.. = secondary indexes) equals
+    ///     <paramref name="keyValue" /> to <paramref name="sink" />, as <see cref="ReadByFirstKey" /> does: spans
+    ///     over the mapped file, lock-free, no read lease (the sink bounds the answer: a point read, not a stream).
+    /// </summary>
+    public unsafe int ReadByKey(int keyPosition, long keyValue, IDocumentSink sink)
     {
         var start = Stopwatch.GetTimestamp();
 
         if (!_isReadOnly)
             throw new InvalidOperationException(ErrorMessages.CollectionStoreNotSealed);
 
-        var entries = _primaryIndex.Find(keyValue);
+        if (keyPosition < 0 || keyPosition >= 1 + _secondaryIndexes.Length)
+            throw new ArgumentOutOfRangeException(nameof(keyPosition));
+
+        var entries = GetIndex(keyPosition).Find(keyValue);
 
         foreach (var entry in entries)
         {

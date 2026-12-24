@@ -16,5 +16,13 @@ public enum MessageType
     StreamBySecondaryIndexRequest = 13,
 
     /// <summary>Opens a multiplexed connection: see <see cref="Multiplexing" />.</summary>
-    Multiplex = 14
+    Multiplex = 14,
+
+    /// <summary>
+    ///     Multiplexed connections only: the documents whose value at a named index equals a key, in one
+    ///     <see cref="QueryResponse" />. Body: MessagePack [collection name, index name, key value]. A server that
+    ///     does not serve it, or an answer over <see cref="Multiplexing.MaxAnswerBody" />, gets a failed
+    ///     <see cref="StatusResponse" />: the client then streams the documents (<see cref="StreamBySecondaryIndexRequest" />).
+    /// </summary>
+    QueryBySecondaryIndexRequest = 15
 }

@@ -128,13 +128,19 @@ tests and tools can depend on the server engine without dragging in the web host
   other and will silently mismatch if only one is updated.
 - `FeedItemBatchSerializer`/`IBatchSerializer` handle the bulk item-streaming path used during a feed session,
   separate from the single-message framing above.
+- `StreamingHelper.WriteMessageAsync` serializes into a thread-static buffer, then copies header and body into a
+  pooled frame sent in one write: the thread-static buffer must never be used across an await (the method may
+  resume on another thread, and while a send is pending the same thread may serialize its next message into it;
+  `WriteMessageTest` fails if it is).
 - `PingMessage` and a few request types have no body — they're special-cased in `StreamingHelper` since a
   zero-length MessagePack payload is skipped entirely for latency.
 - **Multiplexed connections** (`Messages/Multiplexing.cs`): a client sends `MultiplexRequest` (type 14, no body) as
   its first message and the server echoes it; from then on every frame both ways has a 12-byte header (type with
   `Multiplexing.TaggedFlag` 0x40000000 set, body length, request id) and any number of point requests (get by
-  primary key, ping, collections description) are in flight, answered by id in any order. Feeds and streams are not
-  served there (answered by a failed `StatusResponse`): they keep classic connections. Bodies are the usual
+  primary key, ping, collections description, query by secondary index: type 15, `QueryBySecondaryIndexRequest`,
+  body MessagePack [collection, index, key], answered by one `ResultWithData`) are in flight, answered by id in any
+  order. Feeds and streams are not served there (answered by a failed `StatusResponse` whose message ends with
+  `Multiplexing.NotServedSuffix`, older servers included): they keep classic connections. Bodies are the usual
   MessagePack; requests up to 1 MiB (`MaxRequestBody`), answers up to 64 MiB (`MaxAnswerBody`; classic answers stay
   within 1 MiB, the classic readers' limit). An older server closes the connection on type 14, and the client falls
   back to classic connections. `rust/` mirrors the type and header (vectors in `MultiplexedConnectionTest`); the Rust
@@ -193,7 +199,16 @@ tests and tools can depend on the server engine without dragging in the web host
 - Query answers (`ResultWithData`, both kinds of connection) are written by hand into an `AnswerBuffer` (pooled,
   one per connection): the documents are copied once, from the mapped file into the answer, and the documents'
   array header always has a 32-bit count (patched at the end; valid MessagePack, decoded by the .NET and Rust
-  clients alike).
+  clients alike). A query by secondary index on a multiplexed connection is written the same way
+  (`IDataStore.ReadBySecondaryIndex` → `CollectionStore.ReadByKey`: lock-free, no read lease, like a get), up to
+  `AnswerBuffer.MaxBody` (64 MiB; a key with more fails at once, and the client streams it). A classic
+  `StreamBySecondaryIndexRequest` gathers its acknowledgement, batches and end marker in a `BufferedStream` (64 KiB),
+  so a small answer is one send instead of three.
+- **Logging:** Serilog's levels come from `Logging:LogLevel` (`LogLevels.ApplyLevels`: `Default`, Information when
+  absent, and one override per other entry), so `appsettings.json` and `Logging__LogLevel__Default=Warning` apply.
+  Nothing is logged per request at Information or above: the console sink writes under a lock, and two lines per
+  query by secondary key made every query on a server wait for it (local profile, 3 servers, 2M items: 85 % of the
+  server's thread time; queries 15K/s, 87K/s once at Debug).
 - Working directory is force-reset to `AppContext.BaseDirectory` at startup because Windows Service hosting
   defaults to `C:\Windows\System32`.
 
@@ -221,7 +236,10 @@ tests and tools can depend on the server engine without dragging in the web host
 - `Aggregator.RegisterTypedCollection<T>` + `FeedCollection<T>`/`QueryByPrimaryKey<T>` layer typed
   serialize/deserialize/key-extraction on top of the raw `byte[]`/`Item` protocol — register a type before
   feeding/querying it by type.
-- Secondary keys: `Aggregator.QueryBySecondaryKey<T>` (list), `StreamBySecondaryKey<T>` and
+- Secondary keys: `Aggregator.QueryBySecondaryKey<T>` (list: first one request on a multiplexed connection,
+  `MultiplexedConnector.QueryBySecondaryIndex`, answered in one frame; on any failure there, an older server
+  (`SecondaryQueriesNotServed`, remembered per connection), an answer over 64 MiB or an error, the classic stream,
+  which reports the server's errors as before), `StreamBySecondaryKey<T>` and
   `StreamRawDataBySecondaryKey` (streams); `StreamAllData` streams a whole collection the same way (one replica,
   shared `StreamFromOneReplica`). Retries go to another replica only on connection failures
   (`IsConnectionFailure`: I/O errors and `ConnectionClosedException`, the `CacheException` subtype `Connector` throws

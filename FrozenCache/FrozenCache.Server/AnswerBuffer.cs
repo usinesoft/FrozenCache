@@ -52,6 +52,7 @@ internal sealed class AnswerBuffer : IBufferWriter<byte>, IDocumentSink
     {
         _frameStart = _length;
         _tagged = tagged;
+        MaxBody = int.MaxValue;
         var headerSize = tagged ? Multiplexing.HeaderSize : 8;
         GetSpan(headerSize);
         Advance(headerSize);
@@ -97,10 +98,20 @@ internal sealed class AnswerBuffer : IBufferWriter<byte>, IDocumentSink
         Advance(7);
     }
 
+    /// <summary>
+    ///     Largest body of the frame being written: <see cref="Add" /> refuses a document that would pass it (a
+    ///     <see cref="CacheException" /> whose message contains "larger than"), so a key with very many documents
+    ///     fails before the buffer grows. Reset by <see cref="BeginFrame" />.
+    /// </summary>
+    public int MaxBody { get; set; } = int.MaxValue;
+
     /// <summary>One document of the answer, as MessagePack bin.</summary>
     public void Add(ReadOnlySpan<byte> document)
     {
         var length = document.Length;
+        if ((long)BodyLength + length + 5 > MaxBody)
+            throw new CacheException($"The answer is larger than {MaxBody} bytes");
+
         var span = GetSpan(length + 5);
         int header;
         if (length <= byte.MaxValue)
