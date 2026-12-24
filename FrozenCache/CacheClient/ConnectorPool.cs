@@ -88,6 +88,34 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
     public int MultiplexedConnections { get; set; } = 4;
 
     /// <summary>
+    ///     Callers of the multiplexed connections resume on their read loop instead of the thread pool (default
+    ///     false): about 10 µs less per query for a lone caller, but a caller must then never block between awaits.
+    ///     See <see cref="MultiplexedConnector" />. Set it before the first query.
+    /// </summary>
+    public bool InlineCompletions { get; set; }
+
+    private int _inFlight;
+
+    /// <summary>
+    ///     Queries by key the <see cref="Aggregator" /> has in flight on this server: it sends the next one to the
+    ///     server with the fewest, the last one chosen on a tie.
+    /// </summary>
+    public int InFlight => Volatile.Read(ref _inFlight);
+
+    private long _requests;
+
+    /// <summary>Queries by key the <see cref="Aggregator" /> sent to this server so far.</summary>
+    public long Requests => Interlocked.Read(ref _requests);
+
+    internal void BeginRequest()
+    {
+        Interlocked.Increment(ref _inFlight);
+        Interlocked.Increment(ref _requests);
+    }
+
+    internal void EndRequest() => Interlocked.Decrement(ref _inFlight);
+
+    /// <summary>
     ///     Closes the idle connectors and completes their channel, which fails the callers waiting for one. With
     ///     <paramref name="reopen" />, a new empty channel takes its place, for the connectors of the next
     ///     reconnection; otherwise (on dispose) the pool stays closed.
@@ -422,7 +450,8 @@ public sealed class ConnectorPool : IDisposable, IAsyncDisposable
             connector?.Dispose();
             slots[index] = null;
 
-            var opened = new MultiplexedConnector(_server, _port, _useSsl, _validateServerCertificate);
+            var opened = new MultiplexedConnector(_server, _port, _useSsl, _validateServerCertificate,
+                InlineCompletions);
             if (opened.Connect())
             {
                 slots[index] = opened;

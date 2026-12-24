@@ -5,8 +5,7 @@ immutable, versioned snapshot; once fed, a version is served lock-free to any nu
 readers and never mutated. Feeding a new version atomically replaces the previous one.
 
 FrozenCache is a custom TCP protocol on top of a memory-mapped storage engine — not a wrapper
-around an existing database. Server and client are .NET (server: .NET 10, client libraries:
-.NET 8 and .NET 10).
+around an existing database. Server and client are .NET (.NET 10, server and client libraries).
 
 ## Contents
 
@@ -199,7 +198,7 @@ dotnet dev-certs https -ep C:\FrozenCache\dev-cert.pfx -p <password>
 ### 2. Reference the client
 
 Install the [`FrozenCache.Client`](https://www.nuget.org/packages/FrozenCache.Client) package
-(.NET 8 or later), of the same version as the server. The typed examples below use
+(.NET 10 or later), of the same version as the server. The typed examples below use
 [MessagePack](https://github.com/MessagePack-CSharp/MessagePack-CSharp) for serialization, but any
 serializer works.
 
@@ -327,8 +326,13 @@ Product? product = one.FirstOrDefault();
 
 The primary key doesn't have to be unique: a key returns every document fed with it.
 
-Reads are round-robined across connected replicas, preferring replicas known to have the latest
-version of the collection. If a replica fails mid-query, it is marked as disconnected and the
+Reads go to connected replicas, preferring those known to have the latest version of the
+collection: queries by key to the replica with the fewest in flight (a lone caller stays on one
+server, whose threads stay awake; concurrent callers spread), streams in turn.
+`aggregator.InlineCompletions = true` resumes callers of queries by key on the connection's read
+loop instead of the thread pool: about 10 µs less per query for a lone caller (~21 µs instead of
+~32 µs locally), but a caller must then never block between awaits (`.Result`, `Wait()`), and at
+64 concurrent callers gets were ~9 % slower on one PC; off by default. If a replica fails mid-query, it is marked as disconnected and the
 query is retried on another one; the watchdog reconnects it in the background.
 
 Raw bytes are also available when you want to deserialize yourself:
@@ -624,7 +628,7 @@ GitHub releases contain three packages:
 Each package contains a `FrozenCache/` (server) and a `PerfTest/` directory. The portable build
 is started with `dotnet FrozenCache.dll`. The release also has the clients' packages, published
 with the same version: [`FrozenCache.Client`](https://www.nuget.org/packages/FrozenCache.Client) on
-nuget.org (the `CacheClient` and `Messages` assemblies, for .NET 8 and 10, with symbols and
+nuget.org (the `CacheClient` and `Messages` assemblies, for .NET 10, with symbols and
 SourceLink) and [`frozencache-client`](https://crates.io/crates/frozencache-client) on crates.io.
 
 ### Making a release

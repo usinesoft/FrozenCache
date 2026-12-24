@@ -185,9 +185,9 @@ public class Aggregator : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Last server index used for round-robin selection.
+    /// Counter for the round-robin selection.
     /// </summary>
-    private int _lastServer;
+    private int _lastServer = -1;
 
     /// <param name="collectionName">
     /// When given, prefer replicas known to have this collection's last version. If none are known to have
@@ -208,38 +208,99 @@ public class Aggregator : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// The replica the next request goes to (round robin), as described for <see cref="Get"/>; it may have lost its
-    /// connection meanwhile. Throws <see cref="InvalidOperationException"/> if no replica is connected.
+    /// The replica the next request goes to, as described for <see cref="Get"/>; it may have lost its connection
+    /// meanwhile. Throws <see cref="InvalidOperationException"/> if no replica is connected. Allocates nothing.
     /// </summary>
-    private ConnectorPool ChoosePool(string? collectionName)
+    /// <param name="collectionName">As for <see cref="Get"/>.</param>
+    /// <param name="balanced">
+    /// For queries counted in <see cref="ConnectorPool.InFlight"/> (by key): the replica with the fewest in flight,
+    /// the last one chosen on a tie, so a lone caller stays on one server, whose threads stay awake (alternating
+    /// costs it ~10 µs per query: the other servers' threads fall asleep between its queries), while concurrent
+    /// callers spread over the replicas. Otherwise (streams, feeds: not counted) round robin.
+    /// </param>
+    private ConnectorPool ChoosePool(string? collectionName, bool balanced = false)
     {
-        var connected = _pools.Where(x => x.IsConnected).ToArray();
+        string? lastVersion = null;
+        if (collectionName != null)
+        {
+            lock (_versionMapLock)
+            {
+                _clusterLastVersion.TryGetValue(collectionName, out lastVersion);
+            }
+        }
 
-        if (connected.Length == 0)
+        // candidates: the connected replicas at the last version, or every connected one if none is
+        var connected = 0;
+        var upToDate = 0;
+        foreach (var pool in _pools)
+        {
+            if (!pool.IsConnected)
+                continue;
+
+            connected++;
+            if (IsAt(pool, collectionName, lastVersion))
+                upToDate++;
+        }
+
+        if (connected == 0)
         {
             throw new InvalidOperationException("No connected pools available. Please check the connection status of the servers.");
         }
 
-        var candidates = connected;
+        var onlyUpToDate = upToDate > 0;
+        if (!onlyUpToDate && collectionName != null)
+            Debug.Print(
+                $"Get : no replica confirmed at the last version for '{collectionName}' yet, falling back to any connected replica");
 
-        if (collectionName != null)
+        var count = onlyUpToDate ? upToDate : connected;
+
+        if (balanced)
         {
-            var upToDate = GetPoolsWithLastVersion(collectionName).Where(p => p.IsConnected).ToArray();
+            var last = _lastBalanced;
+            ConnectorPool? best = null;
+            var bestInFlight = int.MaxValue;
+            foreach (var pool in _pools)
+            {
+                if (!IsCandidate(pool))
+                    continue;
 
-            if (upToDate.Length > 0)
-                candidates = upToDate;
-            else
-                Debug.Print(
-                    $"Get : no replica confirmed at the last version for '{collectionName}' yet, falling back to any connected replica");
+                var inFlight = pool.InFlight;
+                if (inFlight < bestInFlight || (inFlight == bestInFlight && pool == last))
+                {
+                    best = pool;
+                    bestInFlight = inFlight;
+                }
+            }
+
+            if (best != null)
+            {
+                _lastBalanced = best;
+                return best;
+            }
         }
 
         // Round-robin selection of the next available pool
-        var pool = candidates[_lastServer % candidates.Length];
+        var index = (int)((uint)Interlocked.Increment(ref _lastServer) % (uint)count);
+        foreach (var pool in _pools)
+        {
+            if (IsCandidate(pool) && index-- == 0)
+                return pool;
+        }
 
-        _lastServer = (_lastServer + 1) % candidates.Length; // Round-robin selection
+        // the candidates changed meanwhile
+        return ChoosePool(collectionName, balanced);
 
-        return pool;
+        bool IsCandidate(ConnectorPool pool) =>
+            pool.IsConnected && (!onlyUpToDate || IsAt(pool, collectionName, lastVersion));
     }
+
+    /// <summary>True if the replica reported <paramref name="lastVersion"/> for the collection.</summary>
+    private static bool IsAt(ConnectorPool pool, string? collectionName, string? lastVersion) =>
+        lastVersion != null && pool.LastKnownVersions.TryGetValue(collectionName!, out var version) &&
+        version == lastVersion;
+
+    /// <summary>The replica <see cref="ChoosePool"/> chose last in balanced mode.</summary>
+    private volatile ConnectorPool? _lastBalanced;
 
     /// <summary>
     /// Multiplexed connections per replica for queries by primary key (default 4; see
@@ -255,6 +316,23 @@ public class Aggregator : IDisposable, IAsyncDisposable
             ArgumentOutOfRangeException.ThrowIfNegative(value);
             foreach (var pool in _pools)
                 pool.MultiplexedConnections = value;
+        }
+    }
+
+    /// <summary>
+    /// Callers of queries by key on multiplexed connections resume on the connection's read loop instead of the
+    /// thread pool (default false; see <see cref="ConnectorPool.InlineCompletions"/>): about 10 µs less per query
+    /// for a lone caller. A caller must then never block between two awaits (<c>.Result</c>, <c>Wait()</c>, a lock
+    /// held long), or it would hold up every answer of its connection, its own next one included. Set it before the
+    /// first query.
+    /// </summary>
+    public bool InlineCompletions
+    {
+        get => _pools[0].InlineCompletions;
+        set
+        {
+            foreach (var pool in _pools)
+                pool.InlineCompletions = value;
         }
     }
 
@@ -398,18 +476,22 @@ public class Aggregator : IDisposable, IAsyncDisposable
         return result;
     }
 
-    public async Task<List<byte[]>> QueryRawDataByPrimaryKey(string collection, params long[] keys)
+    public Task<List<byte[]>> QueryRawDataByPrimaryKey(string collection, params long[] keys)
     {
         // only single-key queries go through the local cache: a query for several keys is one round trip to the
         // server, while the cache would fetch each missing key separately (the server's answer doesn't say which
         // key each document belongs to)
         if (keys.Length == 1 && _localCaches.TryGetValue(collection, out var cache))
+            return FromLocalCache(cache, keys[0]);
+
+        // no async frame of its own when it goes to the server
+        return InternalQueryRawDataByPrimaryKey(collection, keys);
+
+        static async Task<List<byte[]>> FromLocalCache(LruLocalCache cache, long key)
         {
-            var item = await cache.TryGetAsync(keys[0]);
+            var item = await cache.TryGetAsync(key);
             return item == null ? [] : [.. item.Documents];
         }
-
-        return await InternalQueryRawDataByPrimaryKey(collection, keys);
     }
 
     /// <summary>
@@ -423,41 +505,56 @@ public class Aggregator : IDisposable, IAsyncDisposable
         while (true)
         {
             ConnectorPool pool;
-            Connector connector;
             try
             {
-                pool = ChoosePool(collection);
-
-                var multiplexed = pool.GetMultiplexed();
-                if (multiplexed != null)
-                {
-                    try
-                    {
-                        return await multiplexed.QueryByPrimaryKey(collection, keys);
-                    }
-                    catch (Exception e) when (IsConnectionFailure(e))
-                    {
-                        Debug.Print($"QueryByPrimaryKey : replica {pool.Address} failed, trying another one: {e.Message}");
-                        pool.MarkAsNotConnected();
-                        continue;
-                    }
-                }
-
-                connector = await pool.Get();
+                pool = ChoosePool(collection, balanced: true);
             }
             catch (InvalidOperationException) when (_pools.Any(p => p.IsConnected))
             {
-                // the selected replica went down meanwhile, but another one is still connected
                 continue;
             }
 
+            pool.BeginRequest();
             try
             {
-                return await RunOn(pool, connector, c => c.QueryByPrimaryKey(collection, keys));
+                Connector connector;
+                try
+                {
+                    var multiplexed = pool.GetMultiplexed();
+                    if (multiplexed != null)
+                    {
+                        try
+                        {
+                            return await multiplexed.QueryByPrimaryKey(collection, keys);
+                        }
+                        catch (Exception e) when (IsConnectionFailure(e))
+                        {
+                            Debug.Print($"QueryByPrimaryKey : replica {pool.Address} failed, trying another one: {e.Message}");
+                            pool.MarkAsNotConnected();
+                            continue;
+                        }
+                    }
+
+                    connector = await pool.Get();
+                }
+                catch (InvalidOperationException) when (_pools.Any(p => p.IsConnected))
+                {
+                    // the selected replica went down meanwhile, but another one is still connected
+                    continue;
+                }
+
+                try
+                {
+                    return await RunOn(pool, connector, c => c.QueryByPrimaryKey(collection, keys));
+                }
+                catch (Exception e) when (IsConnectionFailure(e))
+                {
+                    Debug.Print($"QueryByPrimaryKey : replica {pool.Address} failed, trying another one: {e.Message}");
+                }
             }
-            catch (Exception e) when (IsConnectionFailure(e))
+            finally
             {
-                Debug.Print($"QueryByPrimaryKey : replica {pool.Address} failed, trying another one: {e.Message}");
+                pool.EndRequest();
             }
         }
     }
@@ -535,7 +632,7 @@ public class Aggregator : IDisposable, IAsyncDisposable
         ConnectorPool pool;
         try
         {
-            pool = ChoosePool(collection);
+            pool = ChoosePool(collection, balanced: true);
         }
         catch (InvalidOperationException)
         {
@@ -545,6 +642,7 @@ public class Aggregator : IDisposable, IAsyncDisposable
         if (pool.GetMultiplexed() is not { SecondaryQueriesNotServed: false } multiplexed)
             return null;
 
+        pool.BeginRequest();
         try
         {
             return await multiplexed.QueryBySecondaryIndex(collection, indexName, keyValue);
@@ -558,6 +656,10 @@ public class Aggregator : IDisposable, IAsyncDisposable
         catch (CacheException)
         {
             return null;
+        }
+        finally
+        {
+            pool.EndRequest();
         }
     }
 

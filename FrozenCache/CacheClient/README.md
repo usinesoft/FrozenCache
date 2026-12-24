@@ -14,7 +14,7 @@ The client talks to one server or to several replicas of the same data:
 - an optional local LRU cache answers repeated primary-key lookups without a round trip, and is cleared by each
   new version.
 
-Targets .NET 8 and .NET 10. Use the same version of the client and the server.
+Targets .NET 10. Use the same version of the client and the server.
 
 On Linux, don't set `DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1` in an application that uses this client: parts
 of it read and write sockets synchronously, which can block for good on the runtime's socket threads.

@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics;
 using System.Net.Sockets;
 using MessagePack;
 using Messages;
@@ -14,13 +15,34 @@ namespace CacheClient;
 ///         A failure of the connection fails every request in flight with a <see cref="ConnectionClosedException" />
 ///         (or the I/O error), and the connector stays unusable (<see cref="IsHealthy" /> false): open a new one.
 ///     </para>
+///     <para>
+///         Callers resume on the thread pool, one hop after the read loop. With <paramref name="inlineCompletions" />,
+///         the answers that came in one read resume their callers on the read loop itself, one after the other (after
+///         <see cref="InlineBatchTime" /> on one read, the rest resume on the thread pool): about 10 µs less per request
+///         for a lone caller, and the requests they send meanwhile go out together. A caller must then not block
+///         between two awaits (<c>.Result</c>, <c>Wait()</c>, a lock held long): it would hold up every answer of that
+///         connection, its own next one included, which never comes. A failure always resumes on the thread pool.
+///     </para>
 /// </summary>
 public sealed class MultiplexedConnector(
     string host,
     int port,
     bool useSsl = false,
-    bool validateServerCertificate = true) : IDisposable
+    bool validateServerCertificate = true,
+    bool inlineCompletions = false) : IDisposable
 {
+    /// <summary>
+    ///     With inline completions, the time the read loop spends resuming the callers of one read before it hands
+    ///     the rest to the thread pool.
+    /// </summary>
+    public static readonly TimeSpan InlineBatchTime = TimeSpan.FromMicroseconds(50);
+
+    private static readonly long InlineBatchTicks =
+        Math.Max(1, (long)(InlineBatchTime.TotalSeconds * Stopwatch.Frequency));
+
+    /// <summary>True if callers resume on the read loop (see the class remarks).</summary>
+    public bool InlineCompletions => inlineCompletions;
+
     private TcpClient? _client;
     private Stream? _stream;
 
@@ -154,9 +176,24 @@ public sealed class MultiplexedConnector(
     /// </summary>
     public async Task<List<byte[]>> QueryBySecondaryIndex(string collection, string indexName, long keyValue)
     {
+        var waiter = SendSecondaryIndexQuery(collection, indexName, keyValue);
+        try
+        {
+            return await waiter.Task.ConfigureAwait(false);
+        }
+        catch (CacheException e) when (e is not ConnectionClosedException &&
+                                       e.Message.EndsWith(Multiplexing.NotServedSuffix, StringComparison.Ordinal))
+        {
+            SecondaryQueriesNotServed = true;
+            throw;
+        }
+    }
+
+    /// <summary>Sends a query by secondary index: [collection name, index name, key value].</summary>
+    private QueryWaiter SendSecondaryIndexQuery(string collection, string indexName, long keyValue)
+    {
         var waiter = new QueryWaiter();
 
-        // [collection name, index name, key value]
         var body = new MessagePackWriter();
         byte[]? bytes = null;
         try
@@ -178,16 +215,7 @@ public sealed class MultiplexedConnector(
                 ArrayPool<byte>.Shared.Return(bytes);
         }
 
-        try
-        {
-            return await waiter.Task.ConfigureAwait(false);
-        }
-        catch (CacheException e) when (e is not ConnectionClosedException &&
-                                       e.Message.EndsWith(Multiplexing.NotServedSuffix, StringComparison.Ordinal))
-        {
-            SecondaryQueriesNotServed = true;
-            throw;
-        }
+        return waiter;
     }
 
     /// <summary>True if the server answers.</summary>
@@ -252,6 +280,23 @@ public sealed class MultiplexedConnector(
             _ = WriteLoopAsync();
     }
 
+    /// <summary>
+    ///     Takes the writer while the read loop resumes callers inline, so the requests they send meanwhile are only
+    ///     queued, and go out together when it starts the write loop after them. False if a write is in progress: it
+    ///     takes them anyway once done.
+    /// </summary>
+    private bool HoldWrites()
+    {
+        lock (_sendLock)
+        {
+            if (_writing)
+                return false;
+
+            _writing = true;
+            return true;
+        }
+    }
+
     private async Task WriteLoopAsync()
     {
         try
@@ -286,6 +331,8 @@ public sealed class MultiplexedConnector(
         var input = ArrayPool<byte>.Shared.Rent(64 * 1024);
         var start = 0;
         var end = 0;
+        var readAt = 0L;
+        var held = false;
 
         try
         {
@@ -307,8 +354,19 @@ public sealed class MultiplexedConnector(
                         _waiters.Remove(id, out waiter);
                     }
 
-                    waiter?.Complete(type, input.AsMemory(start + Multiplexing.HeaderSize, size));
+                    // the answers of one read resume inline until InlineBatchTime has passed, then on the thread pool
+                    var inline = inlineCompletions && Stopwatch.GetTimestamp() - readAt < InlineBatchTicks;
+                    if (inline && waiter != null && !held)
+                        held = HoldWrites();
+                    waiter?.Complete(type, input.AsMemory(start + Multiplexing.HeaderSize, size), inline);
                     start += frameLength;
+                }
+
+                if (held)
+                {
+                    // the requests the resumed callers sent meanwhile, in one write
+                    held = false;
+                    _ = WriteLoopAsync();
                 }
 
                 if (start > 0)
@@ -336,6 +394,8 @@ public sealed class MultiplexedConnector(
                     throw new ConnectionClosedException($"The server {Address} closed the connection");
 
                 end += read;
+                if (inlineCompletions)
+                    readAt = Stopwatch.GetTimestamp();
             }
         }
         catch (Exception e)
@@ -380,12 +440,53 @@ public sealed class MultiplexedConnector(
         Fail(new ObjectDisposedException(nameof(MultiplexedConnector)));
     }
 
-    /// <summary>A request waiting for its answer; completed on the read loop, continued on the thread pool.</summary>
-    private abstract class Waiter
+    /// <summary>
+    ///     A request waiting for its answer: its answer is read on the read loop, and its caller resumed there
+    ///     (inline completions) or on the thread pool, where the waiter is its own work item (no allocation).
+    /// </summary>
+    private abstract class Waiter : IThreadPoolWorkItem
     {
-        public abstract void Complete(MessageType type, ReadOnlyMemory<byte> body);
+        private Exception? _error;
 
-        public abstract void Fail(Exception e);
+        /// <summary>Reads the answer (on the read loop, which reuses its buffer after) and resumes the caller.</summary>
+        public void Complete(MessageType type, ReadOnlyMemory<byte> body, bool inline)
+        {
+            try
+            {
+                Accept(type, body);
+            }
+            catch (Exception e)
+            {
+                _error = e;
+            }
+
+            if (inline)
+                Execute();
+            else
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
+
+        /// <summary>Fails the request; the caller resumes on the thread pool, never on the failing thread.</summary>
+        public void Fail(Exception e)
+        {
+            _error = e;
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
+
+        public void Execute()
+        {
+            if (_error != null)
+                SetException(_error);
+            else
+                SetResult();
+        }
+
+        /// <summary>Reads the answer and keeps the result; throws if it is an error.</summary>
+        protected abstract void Accept(MessageType type, ReadOnlyMemory<byte> body);
+
+        protected abstract void SetResult();
+
+        protected abstract void SetException(Exception e);
 
         protected static CacheException Failure(MessageType type, ReadOnlyMemory<byte> body)
         {
@@ -401,56 +502,54 @@ public sealed class MultiplexedConnector(
 
     private sealed class QueryWaiter : Waiter
     {
-        private readonly TaskCompletionSource<List<byte[]>> _completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // continuations run where the result is set: the read loop or this waiter's work item
+        private readonly TaskCompletionSource<List<byte[]>> _completion = new();
+
+        private List<byte[]>? _documents;
 
         public Task<List<byte[]>> Task => _completion.Task;
 
-        public override void Complete(MessageType type, ReadOnlyMemory<byte> body)
+        protected override void Accept(MessageType type, ReadOnlyMemory<byte> body)
         {
+            if (type != MessageType.QueryResponse)
+                throw Failure(type, body);
+
+            // ResultWithData: [single answer, documents, collection name]
+            var reader = new MessagePackReader(body);
             try
             {
-                if (type != MessageType.QueryResponse)
-                    throw Failure(type, body);
-
-                // ResultWithData: [single answer, documents, collection name]
-                var reader = new MessagePackReader(body);
-                List<byte[]> documents;
-                try
-                {
-                    reader.ReadArrayHeader();
-                    reader.ReadBoolean();
-                    var count = (int)reader.ReadArrayHeader();
-                    documents = new List<byte[]>(count);
-                    for (var i = 0; i < count; i++)
-                        documents.Add(reader.ReadRaw((int)reader.ReadBinHeader()));
-                }
-                finally
-                {
-                    reader.Dispose();
-                }
-
-                _completion.TrySetResult(documents);
+                reader.ReadArrayHeader();
+                reader.ReadBoolean();
+                var count = (int)reader.ReadArrayHeader();
+                var documents = new List<byte[]>(count);
+                for (var i = 0; i < count; i++)
+                    documents.Add(reader.ReadRaw((int)reader.ReadBinHeader()));
+                _documents = documents;
             }
-            catch (Exception e)
+            finally
             {
-                _completion.TrySetException(e);
+                reader.Dispose();
             }
         }
 
-        public override void Fail(Exception e) => _completion.TrySetException(e);
+        protected override void SetResult() => _completion.TrySetResult(_documents!);
+
+        protected override void SetException(Exception e) => _completion.TrySetException(e);
     }
 
     private sealed class PingWaiter : Waiter
     {
-        private readonly TaskCompletionSource<bool> _completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _completion = new();
+
+        private bool _answered;
 
         public Task<bool> Task => _completion.Task;
 
-        public override void Complete(MessageType type, ReadOnlyMemory<byte> body) =>
-            _completion.TrySetResult(type == MessageType.Ping);
+        protected override void Accept(MessageType type, ReadOnlyMemory<byte> body) =>
+            _answered = type == MessageType.Ping;
 
-        public override void Fail(Exception e) => _completion.TrySetException(e);
+        protected override void SetResult() => _completion.TrySetResult(_answered);
+
+        protected override void SetException(Exception e) => _completion.TrySetException(e);
     }
 }

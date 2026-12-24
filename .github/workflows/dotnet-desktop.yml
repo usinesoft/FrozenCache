@@ -262,7 +262,7 @@ jobs:
         name: portable-binaries
         path: publish/portable
 
-  # FrozenCache.Client: CacheClient with the Messages assembly inside, for net8.0 and net10.0, and its symbols package
+  # FrozenCache.Client: CacheClient with the Messages assembly inside, for net10.0, and its symbols package
   nuget-package:
     needs: [version, test]
 

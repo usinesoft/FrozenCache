@@ -40,8 +40,7 @@ Reports land in `coverage/` (git-ignored) as `UnitTests.coverage.<format>.<times
 timestamp even with a prefix, so consumers must use a wildcard (e.g. `coverage/*.opencover.*.xml`). OpenCover is the
 format SonarQube's C# analyzer reads. Only assemblies referenced by `UnitTests` are measured, so the `FrozenCache`
 exe and the tools are absent. CI collects coverage on the Debug leg and uploads it as the `coverage` artifact.
-`Messages` and `CacheClient` multi-target `net8.0;net10.0` (they are the client NuGet package); the other projects
-target `net10.0`. `PersistentStore` and `ProfilingTool` use `AllowUnsafeBlocks` (memory-mapped file pointer access).
+All projects target `net10.0` (`Messages` and `CacheClient`, the client NuGet package, included). `PersistentStore` and `ProfilingTool` use `AllowUnsafeBlocks` (memory-mapped file pointer access).
 
 The .NET client ships as one NuGet package, `FrozenCache.Client` (`dotnet pack FrozenCache/CacheClient/CacheClient.csproj`):
 `Messages` is not a package of its own (the id `Messages` is someone else's on nuget.org) but a `PrivateAssets="all"`
@@ -216,8 +215,13 @@ tests and tools can depend on the server engine without dragging in the web host
 
 - `Connector` is a single TCP connection wrapper (one request/response or one feed session at a time).
   `MultiplexedConnector` is a multiplexed connection (see the wire protocol): thread-safe, many point queries in
-  flight, a waiter per request id completed by its read loop (continuations on the thread pool), frames queued while
-  a write is in progress sent together in the next one; a connection failure fails every request in flight
+  flight, a waiter per request id whose answer its read loop reads, resuming the caller on the thread pool (the
+  waiter is its own `IThreadPoolWorkItem`) or, with `inlineCompletions` (`ConnectorPool`/`Aggregator.InlineCompletions`,
+  default off), on the read loop itself for 50 µs per read (`InlineBatchTime`), with the writer held meanwhile
+  (`HoldWrites`) so the requests the resumed callers send go out in one write; failures always resume on the thread
+  pool. Inline: a lone caller's get ~32 → ~21 µs, but a caller blocking between awaits would hang its connection, and
+  at 64 callers gets were ~9 % slower locally. Frames queued while a write is in progress are sent together in the
+  next one; a connection failure fails every request in flight
   (`ConnectionClosedException` or the I/O error) and leaves it unhealthy. `ConnectorPool.GetMultiplexed()` opens up to
   `MultiplexedConnections` (default 4) on demand and hands them out in turn (null when off, not supported by the
   server, or not connectable now); `Aggregator.QueryRawDataByPrimaryKey` uses one when it can, else a classic
@@ -227,7 +231,10 @@ tests and tools can depend on the server engine without dragging in the web host
   Linux with them).
   `ConnectorPool` pools multiple `Connector`s to one server and runs a background watchdog that pings and
   reconnects on failure, flipping `IsConnected`. `Aggregator` fans a logical operation out across multiple
-  `ConnectorPool`s (replicas) — reads round-robin across connected pools, feeds go to *all* pools in parallel,
+  `ConnectorPool`s (replicas) — queries by key (`ChoosePool(balanced: true)`) go to the pool with the fewest in flight
+  (`ConnectorPool.InFlight`, `Requests`), the last one chosen on a tie, so a lone caller stays on one server
+  (alternating cost it ~10 µs per get: idle servers' threads sleep); streams round-robin; `ChoosePool` allocates
+  nothing; feeds go to *all* pools in parallel,
   `DeclareCollection` needs only one reachable replica (unreachable ones are skipped), and `DropCollection` requires
   all replicas to be up. `Aggregator` is `IDisposable`/`IAsyncDisposable`: disposing it stops every pool's watchdog
   and closes its connections (a disposed `ConnectorPool` reports `IsConnected == false`, so calls fail with
